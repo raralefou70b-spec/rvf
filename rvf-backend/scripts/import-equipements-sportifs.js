@@ -1,4 +1,4 @@
-// One-off import: data.sports.gouv.fr (dataset "equipements-sportifs") -> terrains
+// One-off import: equipements.sports.gouv.fr (RES, dataset "data-es") -> terrains
 //
 // Usage:
 //   node scripts/import-equipements-sportifs.js [options]
@@ -7,10 +7,17 @@
 //                       NOTHING) — always leaves `phone` alone, so a number a user added
 //                       via PUT /:id/phone is never overwritten by a re-import.
 //   --reset-progress   forget which departments were already completed and start over
-//   --dep=XX           restrict to one INSEE department code, bypassing the department
-//                       loop and progress file entirely (fast way to smoke-test)
+//   --dep=XX           restrict to one INSEE department code (01, 2A, 971…; "1" is padded
+//                       to "01"), or --dep=none for equipment with no department, bypassing
+//                       the department loop and progress file entirely (fast way to smoke-test)
 //   --limit=N           (only with --dep) stop after N records read from the API
 //   --dry-run           parse and count, but issue no INSERT and touch no local state
+//                       (the final reconciliation still reads the table, read-only)
+//
+// Scope: equipment types that are a sport by themselves (TYPE_SPORTS), plus gymnasiums
+// and "Terrain mixte" only when aps_name lists at least one SPORT_MAP activity. Pools and
+// every other type are left out. Sports come from aps_name, or from the type when aps_name
+// names none of SPORT_MAP's activities (e.g. a city-stade tagged only "Handball").
 //
 // Idempotent: the live Supabase `terrains` table has no natural key for the source's
 // stable "equip_numero" (its `id` is an auto-generated bigint, unlike the VARCHAR(50)
@@ -19,7 +26,7 @@
 // ON CONFLICT (source_id) — DO NOTHING by default, DO UPDATE (minus `phone`) with
 // --force — so re-running is safe for equipment already imported.
 //
-// Resilience: without --dep, the ~143k matching records are fetched one INSEE
+// Resilience: without --dep, the ~137k matching records are fetched one INSEE
 // department at a time (the source's `exports/jsonl` endpoint has no offset/limit cap
 // issue when used unfiltered, but a single 200MB stream has no resume point — sharding
 // by department bounds how much a network drop can cost). Each department is retried
@@ -27,6 +34,10 @@
 // lost — it's simply absent from the progress file) and the run continues. Completed
 // departments are recorded in .import-progress.json next to this script, so re-running
 // the same command later only (re)processes what isn't done yet.
+//
+// Reconciliation: after the import, every department is re-read from the API (ids and
+// coordinates only) and compared with how many of THOSE source_ids are in the table, so
+// rows already in base but outside the current filter can't skew the count.
 require('dotenv').config();
 const fs = require('fs');
 const path = require('path');
@@ -34,47 +45,86 @@ const readline = require('readline');
 const { Readable } = require('stream');
 const { pool } = require('../db');
 
-const DATASET_URL = 'https://data.sports.gouv.fr/api/explore/v2.1/catalog/datasets/equipements-sportifs/exports/jsonl';
-const RECORDS_URL = 'https://data.sports.gouv.fr/api/explore/v2.1/catalog/datasets/equipements-sportifs/records';
+// The RES moved off data.sports.gouv.fr (dataset "equipements-sportifs" now 404s)
+const DATASET_URL = 'https://equipements.sports.gouv.fr/api/explore/v2.1/catalog/datasets/data-es/exports/jsonl';
+const RECORDS_URL = 'https://equipements.sports.gouv.fr/api/explore/v2.1/catalog/datasets/data-es/records';
 const PROGRESS_FILE = path.join(__dirname, '.import-progress.json');
 const BATCH_SIZE = 500;
 const RETRY_ATTEMPTS = 3;
 const DEPT_TIMEOUT_MS = 5 * 60 * 1000;
 
-// aps_name (source facet label) -> this app's SPORTS[].id (App.js)
+// aps_name (source facet label) -> this app's SPORTS[].id (App.js). In data-es, aps_name
+// is a list split on commas, so "Badminton, Jeu de volant" arrives as "Badminton".
 const SPORT_MAP = {
   'Football / Football en salle (Futsal)': 'football',
   'Basket-Ball': 'basketball',
   'Tennis': 'tennis',
   'Rugby à 15 / Rugby à 7': 'rugby',
+  'Rugby à 13 / Rugby à 7': 'rugby',
   'Padel': 'padel',
   'Badminton': 'badminton',
   'Tennis de table': 'pingpong',
   'Volley-ball / Volley-ball de plage (beach-volley) / Green-Volley': 'volleyball',
 };
 
+// equip_type_name -> SPORTS[].id for types imported on their own, whatever aps_name says.
+// The app has no "multisport" sport, so a city-stade falls back to its usual foot + basket.
+const TYPE_SPORTS = {
+  'Terrain de football': ['football'],
+  'Terrain de foot 5x5': ['football'],
+  'Terrain de soccer': ['football'],
+  'Terrain de futsal extérieur': ['football'],
+  'Multisports/City-stades': ['football', 'basketball'],
+  'Court de tennis': ['tennis'],
+  'Terrain de basket-ball': ['basketball'],
+  'Terrain de basket-ball 3x3': ['basketball'],
+  'Salle de basket': ['basketball'],
+  'Terrain de rugby': ['rugby'],
+  'Terrain de rugby à XIII': ['rugby'],
+  'Mini terrain de rugby à 5': ['rugby'],
+  'Piste de padel': ['padel'],
+  'Salle ou terrain de badminton': ['badminton'],
+  'Terrain de AirBadminton': ['badminton'],
+  'Salle de tennis de table': ['pingpong'],
+  'Terrain de volley-ball': ['volleyball'],
+  'Salle de volley-ball': ['volleyball'],
+  'Terrain de beach-volley': ['volleyball'],
+  'Salle de beach-volley': ['volleyball'],
+};
+
+// Types imported only when aps_name lists at least one SPORT_MAP activity — "Terrain
+// mixte" is mostly foot/rugby stadiums, gymnasiums host badminton, ping-pong, volley…
+const ACTIVITY_GATED_TYPES = ['Salle multisports (gymnase)', 'Terrain mixte'];
+
+const NO_DEP_KEY = '__sans_departement__';
+
 const args = process.argv.slice(2);
-// The source stores single-digit department codes without the INSEE leading zero
-// ("1", not "01" — verified live against the API), while Corse ("2A"/"2B") is untouched.
-// Normalize a manually-typed --dep=01 to what the source actually uses, --dep=2A stays as-is.
+// Departments are keyed on dep_code_filled ("01"…"09", "2A", "2B", "971"…), always a
+// string. dep_code drops the leading zero ("1"), so it's not used. A manually-typed
+// --dep=1 is padded to "01"; --dep=none selects equipment with no department.
 const rawDep = (args.find(a => a.startsWith('--dep=')) || '').split('=')[1] || null;
-const dep = rawDep && /^0\d$/.test(rawDep) ? rawDep.slice(1) : rawDep;
+const depMode = rawDep !== null;
+const dep = rawDep === 'none' ? null : rawDep && /^\d$/.test(rawDep) ? `0${rawDep}` : rawDep;
 const limit = parseInt((args.find(a => a.startsWith('--limit=')) || '').split('=')[1], 10) || null;
 const dryRun = args.includes('--dry-run');
 const force = args.includes('--force');
 const resetProgress = args.includes('--reset-progress');
 
-function sportsWhereClause() {
-  return Object.keys(SPORT_MAP)
-    .map(label => `aps_name="${label.replace(/"/g, '\\"')}"`)
-    .join(' or ');
+const quote = s => `"${s.replace(/"/g, '\\"')}"`;
+const anyOf = (field, values) => values.map(v => `${field}=${quote(v)}`).join(' or ');
+
+function scopeWhereClause() {
+  const directTypes = anyOf('equip_type_name', Object.keys(TYPE_SPORTS));
+  const gatedTypes = anyOf('equip_type_name', ACTIVITY_GATED_TYPES);
+  const activities = anyOf('aps_name', Object.keys(SPORT_MAP));
+  return `(${directTypes}) or ((${gatedTypes}) and (${activities}))`;
 }
 
 // depCode: a real INSEE code, or null for the bucket of equipment with no department set
 function buildWhereClause(depCode) {
-  let where = `(${sportsWhereClause()})`;
+  let where = `(${scopeWhereClause()})`;
   if (depCode === undefined) return where; // no department filter at all (only used by --dep-less discovery base)
-  where += depCode === null ? ' and dep_code is null' : ` and dep_code="${String(depCode).replace(/"/g, '')}"`;
+  where += depCode === null ? ' and dep_code_filled is null' : ` and dep_code_filled="${String(depCode).replace(/"/g, '')}"`;
   return where;
 }
 
@@ -87,15 +137,23 @@ function normalizeUrl(raw) {
   return stripped ? `https://${stripped}` : null;
 }
 
+function hasCoordinates(r) {
+  return Number.isFinite(Number(r.equip_coordonnees?.lat)) && Number.isFinite(Number(r.equip_coordonnees?.lon));
+}
+
+const NO_COORDS = Symbol('no-coords');
+
+// Returns the row, NO_COORDS (counted and reported apart), or null for anything else unusable
 function mapRecord(r) {
   if (!r.equip_numero) return null;
 
-  const sports = [...new Set((r.aps_name || []).map(a => SPORT_MAP[a]).filter(Boolean))];
+  let sports = [...new Set((r.aps_name || []).map(a => SPORT_MAP[a]).filter(Boolean))];
+  if (sports.length === 0) sports = TYPE_SPORTS[r.equip_type_name] || [];
   if (sports.length === 0) return null;
 
-  const lat = Number(r.equip_coordonnees?.lat);
-  const lng = Number(r.equip_coordonnees?.lon);
-  if (!Number.isFinite(lat) || !Number.isFinite(lng)) return null;
+  if (!hasCoordinates(r)) return NO_COORDS;
+  const lat = Number(r.equip_coordonnees.lat);
+  const lng = Number(r.equip_coordonnees.lon);
 
   const name = (r.equip_nom || r.inst_nom || 'Équipement sportif').slice(0, 200);
   const city = (r.new_name || '').slice(0, 100);
@@ -185,14 +243,14 @@ async function withRetry(label, fn, attempts = RETRY_ATTEMPTS) {
   throw lastErr;
 }
 
-// Discovers every dep_code present in the filtered dataset (paginated group_by; the API
-// caps each page at 100 groups, and there are 108+, so this must page through).
+// Discovers every dep_code_filled present in the filtered dataset (paginated group_by; the
+// API caps each page at 100 groups, and there are 108+, so this must page through).
 async function discoverDepartments() {
   const where = buildWhereClause(undefined);
   const groups = [];
   let offset = 0;
   for (;;) {
-    const url = `${RECORDS_URL}?where=${encodeURIComponent(where)}&select=${encodeURIComponent('dep_code,count(*) as n')}&group_by=dep_code&order_by=dep_code&limit=100&offset=${offset}`;
+    const url = `${RECORDS_URL}?where=${encodeURIComponent(where)}&select=${encodeURIComponent('dep_code_filled,count(*) as n')}&group_by=dep_code_filled&order_by=dep_code_filled&limit=100&offset=${offset}`;
     const data = await withRetry(`découverte départements (offset=${offset})`, async () => {
       const res = await fetch(url);
       if (!res.ok) throw new Error(`HTTP ${res.status}`);
@@ -202,8 +260,10 @@ async function discoverDepartments() {
     if (data.results.length < 100) break;
     offset += 100;
   }
-  return groups.map(g => ({ code: g.dep_code, count: g.n }));
+  return groups.map(g => ({ code: g.dep_code_filled, count: g.n }));
 }
+
+const depKey = depCode => (depCode === null ? NO_DEP_KEY : depCode);
 
 // Streams and upserts one department (or the null-department bucket). Returns stats.
 async function importDepartment(depCode) {
@@ -212,7 +272,7 @@ async function importDepartment(depCode) {
   if (!res.ok || !res.body) throw new Error(`HTTP ${res.status}`);
 
   const rl = readline.createInterface({ input: Readable.fromWeb(res.body), crlfDelay: Infinity });
-  const stats = { fetched: 0, parseErrors: 0, skipped: 0, inserted: 0, updated: 0, duplicates: 0 };
+  const stats = { fetched: 0, parseErrors: 0, skipped: 0, noCoords: 0, inserted: 0, updated: 0, duplicates: 0 };
   let batch = [];
 
   const flush = async () => {
@@ -240,6 +300,15 @@ async function importDepartment(depCode) {
     try { record = JSON.parse(line); } catch { stats.parseErrors++; continue; }
 
     const row = mapRecord(record);
+    if (row === NO_COORDS) {
+      stats.noCoords++;
+      // Equipment with neither department nor coordinates can't be placed anywhere — log it
+      // so it can be fixed at the source instead of silently vanishing
+      if (depCode === null) {
+        console.log(`[import]   sans département ni GPS, non importé : ${record.equip_numero} — ${record.equip_nom || record.inst_nom || '?'} — ${record.equip_type_name} — ${record.new_name || '?'} ${record.inst_cp || ''}`.trimEnd());
+      }
+      continue;
+    }
     if (!row) { stats.skipped++; continue; }
 
     batch.push(row);
@@ -255,9 +324,68 @@ function addStats(totals, s) {
   for (const k of Object.keys(s)) totals[k] += s[k];
 }
 
+// Re-reads one department's ids + coordinates from the API and counts how many of those
+// exact source_ids are in the table. Rows in base that the filter no longer returns are
+// never looked at, so they can't inflate or mask the gap.
+async function reconcileDepartment(depCode) {
+  const url = `${DATASET_URL}?where=${encodeURIComponent(buildWhereClause(depCode))}&select=${encodeURIComponent('equip_numero,equip_coordonnees')}`;
+  const res = await fetch(url, { signal: AbortSignal.timeout(DEPT_TIMEOUT_MS) });
+  if (!res.ok || !res.body) throw new Error(`HTTP ${res.status}`);
+
+  const rl = readline.createInterface({ input: Readable.fromWeb(res.body), crlfDelay: Infinity });
+  const r = { apiCount: 0, noCoords: 0, noId: 0, expected: 0, inDb: 0 };
+  const ids = [];
+  for await (const line of rl) {
+    if (!line.trim()) continue;
+    const rec = JSON.parse(line);
+    r.apiCount++;
+    if (!rec.equip_numero) r.noId++;
+    else if (!hasCoordinates(rec)) r.noCoords++;
+    else ids.push(`gouv:${rec.equip_numero}`);
+  }
+  r.expected = ids.length;
+  const { rows: [{ n }] } = await pool.query('SELECT count(*)::int AS n FROM terrains WHERE source_id = ANY($1)', [ids]);
+  r.inDb = n;
+  return r;
+}
+
+// fetchedByKey: records streamed by the import THIS run, to flag a truncated stream
+async function reconcile(depCodes, fetchedByKey) {
+  console.log(`\n[import] réconciliation par département : source = lignes renvoyées par l'API avec le filtre, attendus = source moins les équipements sans GPS, en base = combien de ces source_id sont dans la table${dryRun ? ' (dry-run : état actuel, avant import)' : ''}`);
+  const sum = { apiCount: 0, noCoords: 0, noId: 0, expected: 0, inDb: 0 };
+  const gaps = [];
+  for (const code of depCodes) {
+    const key = depKey(code);
+    let r;
+    try {
+      r = await withRetry(`réconciliation ${key}`, () => reconcileDepartment(code));
+    } catch (err) {
+      console.log(`  ? ${key}: non vérifié (${err.message})`);
+      gaps.push(key);
+      continue;
+    }
+    addStats(sum, r);
+    const fetched = fetchedByKey.get(key);
+    const truncated = fetched !== undefined && !limit && fetched !== r.apiCount;
+    const gap = r.expected - r.inDb;
+    if (gap !== 0 || truncated) gaps.push(key);
+    const mark = truncated ? '⚠' : gap === 0 ? '✓' : dryRun ? '+' : '⚠';
+    console.log(`  ${mark} ${key}: source=${r.apiCount}, sans GPS=${r.noCoords}${r.noId ? `, sans numéro=${r.noId}` : ''}, attendus=${r.expected}, en base=${r.inDb}`
+      + (gap ? (dryRun ? `, seraient insérés=${gap}` : `, manquants=${gap}`) : '')
+      + (truncated ? `  (flux d'import tronqué : ${fetched} lus sur ${r.apiCount})` : ''));
+  }
+
+  console.log(`\n[import] total réconciliation : source=${sum.apiCount}, attendus=${sum.expected}, en base=${sum.inDb}, ${dryRun ? 'seraient insérés' : 'manquants'}=${sum.expected - sum.inDb}`);
+  console.log(`[import] équipements écartés faute de coordonnées GPS : ${sum.noCoords}${sum.noId ? ` (+ ${sum.noId} sans numéro d'équipement)` : ''}`);
+  if (!dryRun && gaps.length) console.log(`[import] départements avec écart à examiner : ${gaps.join(', ')}`);
+  else if (!dryRun) console.log('[import] aucun écart : chaque équipement attendu est en base.');
+}
+
 async function runSingleDepartment() {
-  console.log(`[import] département unique ${dep}${limit ? ` (max ${limit} lus)` : ''}`);
+  const key = depKey(dep);
+  console.log(`[import] département unique ${key}${limit ? ` (max ${limit} lus)` : ''}`);
   const stats = await importDepartment(dep);
+  await reconcile([dep], new Map([[key, stats.fetched]]));
   return stats;
 }
 
@@ -269,22 +397,20 @@ async function runAllDepartments() {
   const depts = await discoverDepartments();
   console.log(`[import] ${depts.length} groupes département détectés`);
 
-  const totals = { fetched: 0, parseErrors: 0, skipped: 0, inserted: 0, updated: 0, duplicates: 0 };
+  const totals = { fetched: 0, parseErrors: 0, skipped: 0, noCoords: 0, inserted: 0, updated: 0, duplicates: 0 };
   const failed = [];
-  const reconciliation = []; // { key, apiCount, fetched, matched } for departments processed THIS run
-  let apiTotalAllDepts = 0;
+  const fetchedByKey = new Map();
 
   for (const { code, count } of depts) {
-    const key = code === null ? '__sans_departement__' : code;
-    apiTotalAllDepts += count;
+    const key = depKey(code);
     if (done.has(key)) { console.log(`[import] ${key} déjà traité, ignoré`); continue; }
 
     console.log(`[import] ${key} (${count} équipements dans la source)…`);
     try {
       const stats = await withRetry(`département ${key}`, () => importDepartment(code));
       addStats(totals, stats);
-      console.log(`[import]   → ${stats.inserted} insérés, ${stats.updated} mis à jour, ${stats.duplicates} déjà à jour, ${stats.skipped} ignorés`);
-      reconciliation.push({ key, apiCount: count, fetched: stats.fetched, matched: stats.inserted + stats.updated + stats.duplicates });
+      console.log(`[import]   → ${stats.inserted} insérés, ${stats.updated} mis à jour, ${stats.duplicates} déjà à jour, ${stats.noCoords} sans GPS, ${stats.skipped} ignorés`);
+      fetchedByKey.set(key, stats.fetched);
 
       if (!dryRun) {
         done.add(key);
@@ -294,7 +420,6 @@ async function runAllDepartments() {
     } catch (err) {
       console.error(`[import]   ✗ ${key} abandonné après ${RETRY_ATTEMPTS} tentatives: ${err.message}`);
       failed.push(key);
-      reconciliation.push({ key, apiCount: count, fetched: 0, matched: 0 });
     }
   }
 
@@ -302,23 +427,8 @@ async function runAllDepartments() {
     console.log(`[import] ${failed.length} groupe(s) en échec, relancez la même commande pour reprendre uniquement ceux-ci: ${failed.join(', ')}`);
   }
 
-  console.log('\n[import] réconciliation — départements traités lors de cette exécution :');
-  console.log('  (source vs lus : doit être égal, sinon le flux réseau a été tronqué — voir ⚠. lus vs en base : un écart est normal, ce sont des équipements sans coordonnées GPS, filtrés par le script.)');
-  let anyMismatch = false;
-  for (const r of reconciliation) {
-    const mismatch = r.apiCount !== r.fetched;
-    if (mismatch) anyMismatch = true;
-    console.log(`  ${mismatch ? '⚠' : '✓'} ${r.key}: source=${r.apiCount}, lus=${r.fetched}, en base après import=${r.matched}${mismatch ? `  (écart lecture ${r.fetched - r.apiCount})` : ''}`);
-  }
-  if (!anyMismatch && reconciliation.length) console.log('  aucun écart source/lecture sur les départements traités cette fois.');
-
-  if (!dryRun) {
-    const { rows: [{ n }] } = await pool.query("SELECT count(*)::int AS n FROM terrains WHERE source_id LIKE 'gouv:%'");
-    console.log(`\n[import] réconciliation globale : source RES annonce ${apiTotalAllDepts} équipements (tous départements, y compris ceux déjà importés lors d'exécutions précédentes) ; en base (source_id gouv:*) : ${n}.`);
-    if (n !== apiTotalAllDepts) {
-      console.log(`  écart global : ${n - apiTotalAllDepts} — normal si des départements restent en échec/pas encore traités (voir la liste ci-dessus et le fichier de progression), ou si des équipements source manquent de coordonnées GPS (filtrés par le script, pas affichables sur une carte).`);
-    }
-  }
+  // Every department, including those completed by earlier runs
+  await reconcile(depts.map(d => d.code), fetchedByKey);
 
   return totals;
 }
@@ -332,12 +442,13 @@ async function main() {
     console.log('[import] colonnes source_id/owner_name/website/address/postal_code prêtes');
   }
 
-  const totals = dep ? await runSingleDepartment() : await runAllDepartments();
+  const totals = depMode ? await runSingleDepartment() : await runAllDepartments();
 
-  console.log('[import] terminé.');
+  console.log('\n[import] terminé.');
   console.log(`  lus:              ${totals.fetched}`);
   console.log(`  erreurs de parse: ${totals.parseErrors}`);
-  console.log(`  ignorés (sport hors périmètre / sans coordonnées): ${totals.skipped}`);
+  console.log(`  sans GPS:         ${totals.noCoords}`);
+  console.log(`  ignorés (sans numéro / sans sport reconnu): ${totals.skipped}`);
   console.log(`  insérés:          ${totals.inserted}`);
   if (force) console.log(`  mis à jour:       ${totals.updated}`);
   else console.log(`  déjà présents:    ${totals.duplicates}`);
