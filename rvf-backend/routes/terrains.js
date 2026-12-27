@@ -31,9 +31,26 @@ function rowToTerrain(r) {
   };
 }
 
+// Cluster grid: cells sized to ~CLUSTER_CELL_PX screen pixels at the requested zoom, so a
+// phone viewport gets ~100-200 dots whatever the zoom. Cells are then doubled until the bbox
+// spans at most MAX_CLUSTERS of them, so no bbox (iPad, desktop, hand-written query) can
+// make the response, or the number of markers the app builds from it, blow up.
+const CLUSTER_CELL_PX = 60;
+const MAX_CLUSTERS = 2000;
+
+function clusterCell(z, minLng, minLat, maxLng, maxLat) {
+  let cellLng = (360 / 2 ** z) * (CLUSTER_CELL_PX / 256);
+  // Web Mercator stretches latitude by 1/cos(lat): shrink the cell's lat side to keep it square on screen
+  const midLat = Math.max(-85, Math.min(85, (minLat + maxLat) / 2));
+  const latRatio = Math.cos(midLat * Math.PI / 180);
+  const cellsIn = c => Math.ceil(Math.max(0, maxLng - minLng) / c) * Math.ceil(Math.max(0, maxLat - minLat) / (c * latRatio));
+  while (cellsIn(cellLng) > MAX_CLUSTERS) cellLng *= 2;
+  return { cellLng, cellLat: cellLng * latRatio };
+}
+
 // GET /api/terrains
 // - no bbox: full list (used by the admin panel)
-// - bbox + zoom < 12: lat/lng-rounded cluster counts (cheap, avoids shipping every row while zoomed out)
+// - bbox + zoom < 12: grid cluster counts (cheap, avoids shipping every row while zoomed out)
 // - bbox + zoom >= 12: individual terrains within the bbox, capped
 router.get('/', optionalAuth, async (req, res) => {
   try {
@@ -53,20 +70,24 @@ router.get('/', optionalAuth, async (req, res) => {
       return res.status(400).json({ error: 'bbox invalide (attendu: minLng,minLat,maxLng,maxLat).' });
     }
     const [minLng, minLat, maxLng, maxLat] = parts;
-    const z = Number(zoom) || 0;
+    const z = Math.max(0, Math.min(20, Math.round(Number(zoom) || 0)));
 
     if (z < 12) {
-      const precision = Math.max(0, Math.min(4, Math.floor(z / 2)));
+      const { cellLng, cellLat } = clusterCell(z, minLng, minLat, maxLng, maxLat);
+      // Grid anchored at 0,0 (not at the bbox corner) so dots don't jump while panning;
+      // each dot sits at its terrains' centroid. LIMIT is a backstop — clusterCell already bounds it.
       const { rows } = await pool.query(
-        `SELECT round(lat::numeric, $1) AS lat, round(lng::numeric, $1) AS lng, count(*)::int AS count
+        `SELECT avg(lat)::float8 AS lat, avg(lng)::float8 AS lng, count(*)::int AS count
          FROM terrains
-         WHERE lat BETWEEN $2 AND $3 AND lng BETWEEN $4 AND $5
-         GROUP BY 1, 2`,
-        [precision, minLat, maxLat, minLng, maxLng]
+         WHERE lat BETWEEN $1 AND $2 AND lng BETWEEN $3 AND $4
+         GROUP BY floor(lng / $5::float8), floor(lat / $6::float8)
+         LIMIT $7`,
+        [minLat, maxLat, minLng, maxLng, cellLng, cellLat, MAX_CLUSTERS]
       );
+      const round5 = n => Math.round(n * 1e5) / 1e5;
       return res.json({
         mode: 'clusters',
-        clusters: rows.map(r => ({ lat: parseFloat(r.lat), lng: parseFloat(r.lng), count: r.count })),
+        clusters: rows.map(r => ({ lat: round5(r.lat), lng: round5(r.lng), count: r.count })),
       });
     }
 
