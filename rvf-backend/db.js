@@ -21,6 +21,68 @@ async function generateUniqueReferralCode(queryable, name) {
   return prefix + Date.now().toString().slice(-6);
 }
 
+// --- Terrain visibility -------------------------------------------------------------
+// RES terrains carry a few source attributes (type, free access, school…) and a `visible`
+// flag computed from terrain_visibility_rules; the API only serves visible rows. Masking,
+// not deletion: widening the filter = add/enable a rule, then REFRESH_VISIBILITY_SQL.
+
+// Initial rules (filter 7): free access, not school, not run by an association or a
+// private company, not indoor. Seeded once; later edits to the table are never overwritten.
+const CLUB_GEST_TYPES = ['Association(s)', 'Etablissement privé commercial', 'Privé non commercial'];
+const INITIAL_VISIBILITY_RULES = [
+  { equip_type: 'Multisports/City-stades', exclude_gest_types: CLUB_GEST_TYPES, exclude_natures: ['Intérieur'] },
+  { equip_type: 'Court de tennis',         exclude_gest_types: CLUB_GEST_TYPES, exclude_natures: ['Intérieur'] },
+];
+
+async function migrateTerrainVisibility(queryable) {
+  await queryable.query(`
+    ALTER TABLE terrains
+      ADD COLUMN IF NOT EXISTS equip_type          TEXT,
+      ADD COLUMN IF NOT EXISTS acc_libre           BOOLEAN,
+      ADD COLUMN IF NOT EXISTS scolaire            BOOLEAN,
+      ADD COLUMN IF NOT EXISTS hors_service        BOOLEAN,
+      ADD COLUMN IF NOT EXISTS inst_particularites TEXT[],
+      ADD COLUMN IF NOT EXISTS usagers             TEXT[],
+      ADD COLUMN IF NOT EXISTS gest_type           TEXT,
+      ADD COLUMN IF NOT EXISTS nature              TEXT,
+      ADD COLUMN IF NOT EXISTS visible             BOOLEAN NOT NULL DEFAULT true`);
+  await queryable.query(`
+    CREATE TABLE IF NOT EXISTS terrain_visibility_rules (
+      equip_type         TEXT PRIMARY KEY,
+      require_acc_libre  BOOLEAN NOT NULL DEFAULT true,
+      exclude_scolaire   BOOLEAN NOT NULL DEFAULT true,
+      exclude_gest_types TEXT[]  NOT NULL DEFAULT '{}',
+      exclude_natures    TEXT[]  NOT NULL DEFAULT '{}',
+      enabled            BOOLEAN NOT NULL DEFAULT true
+    )`);
+  for (const r of INITIAL_VISIBILITY_RULES) {
+    await queryable.query(
+      `INSERT INTO terrain_visibility_rules (equip_type, exclude_gest_types, exclude_natures)
+       VALUES ($1, $2, $3) ON CONFLICT (equip_type) DO NOTHING`,
+      [r.equip_type, r.exclude_gest_types, r.exclude_natures]);
+  }
+  // Every map query filters on visible, so the index only holds the rows actually served
+  await queryable.query('CREATE INDEX IF NOT EXISTS terrains_visible_lat_lng_idx ON terrains (lat, lng) WHERE visible');
+}
+
+// Every unknown is resolved explicitly so visible can never be NULL: no rule for the type
+// → hidden; acc_libre empty → not free → hidden; scolaire, hors_service, particularités,
+// gestionnaire or nature empty → not excluded on that criterion. User-added terrains
+// (source_id IS NULL) are never touched and stay visible.
+const REFRESH_VISIBILITY_SQL = `
+  UPDATE terrains t SET visible = COALESCE((
+      SELECT r.enabled
+         AND (NOT r.require_acc_libre OR COALESCE(t.acc_libre, false))
+         AND (NOT r.exclude_scolaire  OR NOT COALESCE(t.scolaire, false))
+         AND NOT COALESCE(t.hors_service, false)
+         AND NOT COALESCE('Etablissement pénitentiaire' = ANY(t.inst_particularites), false)
+         AND NOT COALESCE(t.gest_type = ANY(r.exclude_gest_types), false)
+         AND NOT COALESCE(t.nature    = ANY(r.exclude_natures), false)
+      FROM terrain_visibility_rules r
+      WHERE r.equip_type = t.equip_type
+    ), false)
+  WHERE t.source_id IS NOT NULL`;
+
 async function init() {
   const client = await pool.connect();
   try {
@@ -89,6 +151,9 @@ async function init() {
     await client.query(`
       CREATE INDEX IF NOT EXISTS terrains_lat_lng_idx ON terrains (lat, lng)
     `).catch(e => console.warn('[DB] terrains lat/lng index:', e.message));
+
+    await migrateTerrainVisibility(client)
+      .catch(e => console.warn('[DB] terrains visibility migration:', e.message));
 
     await client.query(`
       CREATE TABLE IF NOT EXISTS reports (
@@ -179,4 +244,4 @@ async function seedTerrains(client) {
   console.log(`Seeded ${SEEDED_TERRAINS.length} terrains.`);
 }
 
-module.exports = { pool, init, generateUniqueReferralCode };
+module.exports = { pool, init, generateUniqueReferralCode, migrateTerrainVisibility, REFRESH_VISIBILITY_SQL };

@@ -19,6 +19,12 @@
 // every other type are left out. Sports come from aps_name, or from the type when aps_name
 // names none of SPORT_MAP's activities (e.g. a city-stade tagged only "Handball").
 //
+// Visibility: what is imported is not what the app shows. Each row also gets the RES access
+// attributes (equip_type, acc_libre, scolaire…); new rows go in with visible = false and
+// the run ends by applying terrain_visibility_rules (REFRESH_VISIBILITY_SQL in db.js).
+// Without --force, rows already in base keep their attributes — refresh them with
+// `node scripts/terrain-visibility.js backfill`.
+//
 // Idempotent: the live Supabase `terrains` table has no natural key for the source's
 // stable "equip_numero" (its `id` is an auto-generated bigint, unlike the VARCHAR(50)
 // PK db.js declares for a fresh DB — the two have drifted). This script adds a nullable
@@ -43,7 +49,8 @@ const fs = require('fs');
 const path = require('path');
 const readline = require('readline');
 const { Readable } = require('stream');
-const { pool } = require('../db');
+const { pool, migrateTerrainVisibility, REFRESH_VISIBILITY_SQL } = require('../db');
+const { resAttributes, ATTRIBUTE_COLS } = require('./terrain-visibility');
 
 // The RES moved off data.sports.gouv.fr (dataset "equipements-sportifs" now 404s)
 const DATASET_URL = 'https://equipements.sports.gouv.fr/api/explore/v2.1/catalog/datasets/data-es/exports/jsonl';
@@ -163,6 +170,7 @@ function mapRecord(r) {
   const website = normalizeUrl(r.equip_url);
   const address = (r.inst_adresse || '').trim().slice(0, 200) || null;
   const postalCode = (r.inst_cp || '').trim().slice(0, 10) || null;
+  const attrs = resAttributes(r);
 
   return [
     name,
@@ -182,11 +190,14 @@ function mapRecord(r) {
     address,
     postalCode,
     `gouv:${r.equip_numero}`,     // source_id — idempotency key for this import
+    false,                        // visible — hidden until the refresh at the end of the run applies the rules
+    ...ATTRIBUTE_COLS.map(c => attrs[c]), // RES access attributes the visibility rules read
   ];
 }
 
-const COLS = ['name','sport','sports','city','country','surface','price','lights','phone','lat','lng','added_by','owner_name','website','address','postal_code','source_id'];
-const UPDATABLE_COLS = COLS.filter(c => c !== 'phone' && c !== 'source_id'); // never clobber a user-completed phone number
+const COLS = ['name','sport','sports','city','country','surface','price','lights','phone','lat','lng','added_by','owner_name','website','address','postal_code','source_id','visible', ...ATTRIBUTE_COLS];
+// never clobber a user-completed phone number; visible is left to the rules refresh
+const UPDATABLE_COLS = COLS.filter(c => c !== 'phone' && c !== 'source_id' && c !== 'visible');
 
 const MIGRATION_SQL = `
   ALTER TABLE terrains ADD COLUMN IF NOT EXISTS source_id TEXT;
@@ -439,7 +450,8 @@ async function main() {
 
   if (!dryRun) {
     await pool.query(MIGRATION_SQL);
-    console.log('[import] colonnes source_id/owner_name/website/address/postal_code prêtes');
+    await migrateTerrainVisibility(pool);
+    console.log('[import] colonnes source_id/owner_name/website/address/postal_code et visibilité prêtes');
   }
 
   const totals = depMode ? await runSingleDepartment() : await runAllDepartments();
@@ -452,6 +464,13 @@ async function main() {
   console.log(`  insérés:          ${totals.inserted}`);
   if (force) console.log(`  mis à jour:       ${totals.updated}`);
   else console.log(`  déjà présents:    ${totals.duplicates}`);
+
+  // New rows went in hidden; apply terrain_visibility_rules to every RES row
+  if (!dryRun) {
+    await pool.query(REFRESH_VISIBILITY_SQL);
+    const { rows: [c] } = await pool.query('SELECT count(*) FILTER (WHERE visible)::int AS visible, count(*)::int AS total FROM terrains');
+    console.log(`  visibilité recalculée : ${c.visible} terrains visibles sur ${c.total}`);
+  }
 }
 
 main()

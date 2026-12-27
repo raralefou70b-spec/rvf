@@ -27,6 +27,7 @@ function rowToTerrain(r) {
     postalCode: r.postal_code || null,
     addedBy:   r.added_by,
     verified:  r.verified !== false,
+    visible:   r.visible !== false,
     createdAt: r.created_at,
   };
 }
@@ -48,19 +49,27 @@ function clusterCell(z, minLng, minLat, maxLng, maxLat) {
   return { cellLng, cellLat: cellLng * latRatio };
 }
 
-// GET /api/terrains
+// GET /api/terrains — only visible terrains (see terrain_visibility_rules in db.js);
+// ?hidden=1 includes masked ones, admin only.
 // - no bbox: full list (used by the admin panel)
 // - bbox + zoom < 12: grid cluster counts (cheap, avoids shipping every row while zoomed out)
 // - bbox + zoom >= 12: individual terrains within the bbox, capped
 router.get('/', optionalAuth, async (req, res) => {
   try {
-    const { bbox, zoom } = req.query;
+    const { bbox, zoom, hidden } = req.query;
+    const withHidden = hidden === '1';
+    if (withHidden && req.user?.role !== 'admin') {
+      return res.status(403).json({ error: 'Accès admin requis.' });
+    }
+    // Constant SQL fragment, never user input. `visible` lets the planner use the partial index
+    const visibleCond = withHidden ? 'true' : 'visible';
+
     if (!bbox) {
       const limit  = Math.min(2000, Math.max(1, parseInt(req.query.limit, 10)  || 1000));
       const offset = Math.max(0, parseInt(req.query.offset, 10) || 0);
       const [{ rows }, { rows: [{ count }] }] = await Promise.all([
-        pool.query('SELECT * FROM terrains ORDER BY created_at ASC LIMIT $1 OFFSET $2', [limit, offset]),
-        pool.query('SELECT count(*)::int AS count FROM terrains'),
+        pool.query(`SELECT * FROM terrains WHERE ${visibleCond} ORDER BY created_at ASC LIMIT $1 OFFSET $2`, [limit, offset]),
+        pool.query(`SELECT count(*)::int AS count FROM terrains WHERE ${visibleCond}`),
       ]);
       return res.json({ mode: 'terrains', terrains: rows.map(rowToTerrain), total: count, limit, offset });
     }
@@ -79,7 +88,7 @@ router.get('/', optionalAuth, async (req, res) => {
       const { rows } = await pool.query(
         `SELECT avg(lat)::float8 AS lat, avg(lng)::float8 AS lng, count(*)::int AS count
          FROM terrains
-         WHERE lat BETWEEN $1 AND $2 AND lng BETWEEN $3 AND $4
+         WHERE ${visibleCond} AND lat BETWEEN $1 AND $2 AND lng BETWEEN $3 AND $4
          GROUP BY floor(lng / $5::float8), floor(lat / $6::float8)
          LIMIT $7`,
         [minLat, maxLat, minLng, maxLng, cellLng, cellLat, MAX_CLUSTERS]
@@ -93,7 +102,7 @@ router.get('/', optionalAuth, async (req, res) => {
 
     const { rows } = await pool.query(
       `SELECT * FROM terrains
-       WHERE lat BETWEEN $1 AND $2 AND lng BETWEEN $3 AND $4
+       WHERE ${visibleCond} AND lat BETWEEN $1 AND $2 AND lng BETWEEN $3 AND $4
        ORDER BY created_at ASC
        LIMIT 500`,
       [minLat, maxLat, minLng, maxLng]
