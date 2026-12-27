@@ -20,8 +20,9 @@
 // names none of SPORT_MAP's activities (e.g. a city-stade tagged only "Handball").
 //
 // Visibility: what is imported is not what the app shows. Each row also gets the RES access
-// attributes (equip_type, acc_libre, scolaire…); new rows go in with visible = false and
-// the run ends by applying terrain_visibility_rules (REFRESH_VISIBILITY_SQL in db.js).
+// attributes (equip_type, inst_numero, acc_libre, scolaire…); new rows go in with visible =
+// false and the run ends with refreshTerrainVisibility() (visibility.js): rules, then one
+// point per site.
 // Without --force, rows already in base keep their attributes — refresh them with
 // `node scripts/terrain-visibility.js backfill`.
 //
@@ -49,7 +50,8 @@ const fs = require('fs');
 const path = require('path');
 const readline = require('readline');
 const { Readable } = require('stream');
-const { pool, migrateTerrainVisibility, REFRESH_VISIBILITY_SQL } = require('../db');
+const { pool } = require('../db');
+const { migrateTerrainVisibility, refreshTerrainVisibility } = require('../visibility');
 const { resAttributes, ATTRIBUTE_COLS } = require('./terrain-visibility');
 
 // The RES moved off data.sports.gouv.fr (dataset "equipements-sportifs" now 404s)
@@ -465,11 +467,11 @@ async function main() {
   if (force) console.log(`  mis à jour:       ${totals.updated}`);
   else console.log(`  déjà présents:    ${totals.duplicates}`);
 
-  // New rows went in hidden; apply terrain_visibility_rules to every RES row
+  // New rows went in hidden; apply the rules and the one-point-per-site grouping to every row
   if (!dryRun) {
-    await pool.query(REFRESH_VISIBILITY_SQL);
+    const r = await refreshTerrainVisibility(pool);
     const { rows: [c] } = await pool.query('SELECT count(*) FILTER (WHERE visible)::int AS visible, count(*)::int AS total FROM terrains');
-    console.log(`  visibilité recalculée : ${c.visible} terrains visibles sur ${c.total}`);
+    console.log(`  visibilité recalculée : ${r.eligible} éligibles en ${r.kept} sites, ${c.visible} terrains visibles sur ${c.total}`);
   }
 }
 

@@ -13,7 +13,9 @@ function rowToTerrain(r) {
     lat:       r.lat  ? parseFloat(r.lat)    : null,
     lng:       r.lng  ? parseFloat(r.lng)    : null,
     surface:   r.surface,
-    sports:    r.sports || [],
+    // A site's kept point carries every sport of the site (visibility.js), so the app's
+    // sport filters, which read `sports`, also find the terrains grouped behind it
+    sports:    r.site_sports?.length ? r.site_sports : (r.sports || []),
     sport:     r.sport || (r.sports || [])[0] || '',
     lights:    r.lights,
     free:      r.free !== undefined ? r.free : !r.fee,

@@ -2,7 +2,7 @@
 //
 //   node scripts/terrain-visibility.js migrate    add columns, rules table, index (idempotent; init() does it too)
 //   node scripts/terrain-visibility.js backfill   copy RES access attributes onto existing terrains, by source_id
-//   node scripts/terrain-visibility.js refresh    recompute terrains.visible from terrain_visibility_rules
+//   node scripts/terrain-visibility.js refresh    recompute visible / site_id / site_sports (rules + one point per site)
 //   node scripts/terrain-visibility.js all        the three, in order
 //
 // Widening the filter later = insert/enable a row in terrain_visibility_rules, then `refresh`.
@@ -12,10 +12,11 @@
 require('dotenv').config();
 const readline = require('readline');
 const { Readable } = require('stream');
-const { pool, migrateTerrainVisibility, REFRESH_VISIBILITY_SQL } = require('../db');
+const { pool } = require('../db');
+const { migrateTerrainVisibility, refreshTerrainVisibility, toPgArray } = require('../visibility');
 
 const EXPORT_URL = 'https://equipements.sports.gouv.fr/api/explore/v2.1/catalog/datasets/data-es/exports/jsonl'
-  + '?select=equip_numero,equip_type_name,equip_acc_libre,inst_hs_bool,inst_uai,inst_part_type_filter,'
+  + '?select=equip_numero,inst_numero,equip_type_name,equip_acc_libre,inst_hs_bool,inst_uai,inst_part_type_filter,'
   + 'equip_utilisateur_filter,equip_gest_type,equip_nature';
 const BATCH = 2000;
 
@@ -27,6 +28,7 @@ function resAttributes(e) {
   const parts = asList(e.inst_part_type_filter);
   return {
     equip_type: e.equip_type_name ?? null,
+    inst_numero: e.inst_numero ?? null,
     acc_libre: e.equip_acc_libre == null ? null : String(e.equip_acc_libre) === 'true',
     scolaire: e.inst_uai != null || parts.includes('Etablissement scolaire'),
     hors_service: e.inst_hs_bool == null ? null : e.inst_hs_bool === 'Oui',
@@ -37,9 +39,6 @@ function resAttributes(e) {
   };
 }
 const ATTRIBUTE_COLS = Object.keys(resAttributes({}));
-
-// Arrays inside an unnest() text[] column must travel as Postgres array literals
-const toPgArray = list => '{' + list.map(s => '"' + String(s).replace(/\\/g, '\\\\').replace(/"/g, '\\"') + '"').join(',') + '}';
 
 async function migrate() {
   await migrateTerrainVisibility(pool);
@@ -61,14 +60,14 @@ async function backfill() {
     const col = k => batch.map(b => b[k]);
     const r = await pool.query(`
       UPDATE terrains t SET
-        equip_type = s.equip_type, acc_libre = s.acc_libre, scolaire = s.scolaire,
+        equip_type = s.equip_type, inst_numero = s.inst_numero, acc_libre = s.acc_libre, scolaire = s.scolaire,
         hors_service = s.hors_service, inst_particularites = s.inst_particularites::text[],
         usagers = s.usagers::text[], gest_type = s.gest_type, nature = s.nature
-      FROM unnest($1::text[], $2::text[], $3::bool[], $4::bool[], $5::bool[], $6::text[], $7::text[], $8::text[], $9::text[])
-        AS s(source_id, equip_type, acc_libre, scolaire, hors_service, inst_particularites, usagers, gest_type, nature)
+      FROM unnest($1::text[], $2::text[], $3::bool[], $4::bool[], $5::bool[], $6::text[], $7::text[], $8::text[], $9::text[], $10::text[])
+        AS s(source_id, equip_type, acc_libre, scolaire, hors_service, inst_particularites, usagers, gest_type, nature, inst_numero)
       WHERE t.source_id = s.source_id`,
       [col('source_id'), col('equip_type'), col('acc_libre'), col('scolaire'), col('hors_service'),
-       col('inst_particularites').map(toPgArray), col('usagers').map(toPgArray), col('gest_type'), col('nature')]);
+       col('inst_particularites').map(toPgArray), col('usagers').map(toPgArray), col('gest_type'), col('nature'), col('inst_numero')]);
     updated += r.rowCount;
     batch = [];
   };
@@ -89,9 +88,9 @@ async function backfill() {
 }
 
 async function refresh() {
-  const r = await pool.query(REFRESH_VISIBILITY_SQL);
+  const r = await refreshTerrainVisibility(pool);
   const { rows: [c] } = await pool.query('SELECT count(*) FILTER (WHERE visible)::int AS visible, count(*)::int AS total FROM terrains');
-  console.log(`refresh: visible recalculé sur ${r.rowCount} terrains RES — ${c.visible} visibles sur ${c.total}`);
+  console.log(`refresh: ${r.eligible} terrains RES éligibles, regroupés en ${r.kept} sites — ${c.visible} visibles sur ${c.total} (terrains utilisateurs compris)`);
 }
 
 module.exports = { resAttributes, ATTRIBUTE_COLS };
