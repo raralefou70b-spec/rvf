@@ -25,8 +25,8 @@ router.post('/register', async (req, res) => {
     return res.status(400).json({ error: 'Nom, email et mot de passe requis.' });
   if (acceptTerms !== true)
     return res.status(400).json({ error: "Tu dois accepter les conditions d'utilisation.", code: 'terms_required' });
-  if (password.length < 6)
-    return res.status(400).json({ error: 'Mot de passe trop court (6 caractères min).' });
+  if (typeof password !== 'string' || password.length < 8)
+    return res.status(400).json({ error: 'Mot de passe trop court (8 caractères min).', code: 'password_too_short' });
 
   try {
     const hash = await bcrypt.hash(password, 10);

@@ -28,6 +28,7 @@ function rowToTerrain(r) {
     address:    r.address || null,
     postalCode: r.postal_code || null,
     addedBy:   r.added_by,
+    addedByUserId: r.added_by_user_id ?? null,
     verified:  r.verified !== false,
     visible:   r.visible !== false,
     // User-added (not from the official RES import): the only terrains users can report
@@ -58,6 +59,18 @@ function clusterCell(z, minLng, minLat, maxLng, maxLat) {
 // - no bbox: full list (used by the admin panel)
 // - bbox + zoom < 12: grid cluster counts (cheap, avoids shipping every row while zoomed out)
 // - bbox + zoom >= 12: individual terrains within the bbox, capped
+// Phone numbers: digits with optional leading +, spaces, dots, dashes, parentheses; 6 to 15 digits.
+// Returns the trimmed number, null when empty, undefined when invalid.
+function normalizePhone(v) {
+  if (v === undefined || v === null) return null;
+  if (typeof v !== 'string') return undefined;
+  const s = v.trim();
+  if (!s) return null;
+  if (s.length > 25 || !/^\+?[0-9 ().-]+$/.test(s)) return undefined;
+  const digits = s.replace(/\D/g, '').length;
+  return digits >= 6 && digits <= 15 ? s : undefined;
+}
+
 router.get('/', optionalAuth, async (req, res) => {
   try {
     const { bbox, zoom, hidden } = req.query;
@@ -130,20 +143,17 @@ router.get('/', optionalAuth, async (req, res) => {
   }
 });
 
-// POST /api/terrains — optionalAuth so Supabase-session users (no rvf_token) can also use this fallback
-router.post('/', optionalAuth, async (req, res) => {
-  const { name, city, country, lat, lng, surface, sport, sports, lights, free, price, phone, photos, addedBy } = req.body;
+// POST /api/terrains — signed-in users only: every user-added terrain is tied to an account
+// (moderation, Apple 1.2). The author name always comes from the account, never from the body.
+router.post('/', requireAuth, async (req, res) => {
+  const { name, city, country, lat, lng, surface, sport, sports, lights, free, price, photos } = req.body;
   if (!name || !city) return res.status(400).json({ error: 'Nom et ville requis.' });
+  const phone = normalizePhone(req.body.phone);
+  if (phone === undefined) return res.status(400).json({ error: 'Numéro de téléphone invalide.', code: 'invalid_phone' });
 
   try {
-    // Resolve added_by: prefer body value, then look up in users table if we have a user id
-    let resolvedAddedBy = addedBy || '';
-    if (!resolvedAddedBy && req.user?.id) {
-      const { rows: [u] } = await pool.query(
-        'SELECT name FROM users WHERE id = $1', [req.user.id]
-      ).catch(() => ({ rows: [] }));
-      if (u?.name) resolvedAddedBy = u.name;
-    }
+    const { rows: [u] } = await pool.query('SELECT name FROM users WHERE id = $1', [req.user.id]);
+    const resolvedAddedBy = u?.name || '';
 
     // Insert without id — let the DB sequence generate a bigint automatically
     const { rows } = await pool.query(
@@ -161,19 +171,17 @@ router.post('/', optionalAuth, async (req, res) => {
         price   || 'Gratuit',
         lights  || false,
         free    !== false,
-        phone   || null,
+        phone,
         lat     || null,
         lng     || null,
         resolvedAddedBy,
-        req.user?.id || null,
+        req.user.id,
         photos  || [],
       ]
     );
 
     // Best-effort: increment user terrain count (may not exist in Supabase users table)
-    if (req.user?.id) {
-      pool.query('UPDATE users SET terrains_count = terrains_count + 1, xp = xp + 50 WHERE id = $1', [req.user.id]).catch(() => {});
-    }
+    pool.query('UPDATE users SET terrains_count = terrains_count + 1, xp = xp + 50 WHERE id = $1', [req.user.id]).catch(() => {});
 
     res.status(201).json({ terrain: rowToTerrain(rows[0]) });
   } catch (err) {
@@ -194,13 +202,19 @@ router.delete('/:id', requireAdmin, async (req, res) => {
   }
 });
 
-// PUT /api/terrains/:id/phone
+// PUT /api/terrains/:id/phone  { phone } — only the terrain's author or an admin.
+// An empty phone clears it.
 router.put('/:id/phone', requireAuth, async (req, res) => {
   const { id } = req.params;
-  const { phone } = req.body;
+  const phone = normalizePhone(req.body?.phone);
+  if (phone === undefined) return res.status(400).json({ error: 'Numéro de téléphone invalide.', code: 'invalid_phone' });
   try {
+    const { rows: [t] } = await pool.query('SELECT added_by_user_id FROM terrains WHERE id = $1', [id]);
+    if (!t) return res.status(404).json({ error: 'Terrain introuvable.' });
+    if (req.user.role !== 'admin' && String(t.added_by_user_id) !== String(req.user.id))
+      return res.status(403).json({ error: "Seul l'auteur du terrain peut modifier son numéro.", code: 'not_author' });
     await pool.query('UPDATE terrains SET phone = $1 WHERE id = $2', [phone, id]);
-    res.json({ ok: true });
+    res.json({ ok: true, phone });
   } catch (err) {
     console.error(err);
     res.status(500).json({ error: 'Erreur serveur.' });
