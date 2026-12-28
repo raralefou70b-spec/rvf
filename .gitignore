@@ -21,8 +21,7 @@ yarn-debug.log*
 yarn-error.log*
 *.log
 
-# iOS / Android native builds
-/rvf/ios/
+# Android native project (rvf/ios/ is versioned; its own .gitignore excludes generated files)
 /rvf/android/
 
 # macOS
