@@ -1,5 +1,5 @@
 import { useState, useRef, useEffect, useCallback } from "react";
-import { useTranslation } from "react-i18next";
+import { useTranslation, Trans } from "react-i18next";
 import i18n from "./i18n";
 import PhoneInput from "react-phone-number-input";
 import "react-phone-number-input/style.css";
@@ -21,6 +21,50 @@ function authHeader() {
   const t = localStorage.getItem('rvf_token');
   return t ? { Authorization: `Bearer ${t}` } : {};
 }
+
+// ─── Contact & legal (Apple guideline 1.2) ───────────────────────────────────
+// Single place to change the contact address shown in the app.
+const CONTACT_EMAIL     = "rafael.gimenezps@gmail.com";
+// Moderation / safety texts live in the "mod" namespace (src/i18n-moderation.js)
+const tm = (key, opts) => i18n.t('mod.' + key, opts);
+// Public pages served by the backend (also the addresses given to Apple)
+const LEGAL_CGU_URL     = `${API}/legal/cgu`;
+const LEGAL_PRIVACY_URL = `${API}/legal/confidentialite`;
+
+// ─── Moderation API (reports, blocks) — every rule is enforced server-side ──
+// Same ids as the server (moderation.js REPORT_REASONS); labels follow the app language
+const REPORT_REASONS = ["insulte","harcelement","inapproprie","spam","autre"]
+  .map(id => ({ id, get label() { return tm('reason_' + id); } }));
+const REPORT_ERRORS = ["already_reported","cannot_report_self","not_user_content","not_found"];
+// target: { type: 'direct_message'|'team_message'|'user'|'terrain', id }
+async function reportContent(target, reason, details) {
+  try {
+    const res = await fetch(`${API}/api/reports/content`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", ...authHeader() },
+      body: JSON.stringify({ targetType: target.type, targetId: String(target.id), reason, details }),
+    });
+    if (res.ok) return { ok: true };
+    const d = await res.json().catch(() => ({}));
+    return { ok: false, error: tm(REPORT_ERRORS.includes(d.error) ? 'err_' + d.error : 'err_report_failed') };
+  } catch { return { ok: false, error: tm('err_offline') }; }
+}
+async function blockUser(userId) {
+  try {
+    const res = await fetch(`${API}/api/blocks/${userId}`, { method: "POST", headers: authHeader() });
+    return res.ok;
+  } catch { return false; }
+}
+async function unblockUser(userId) {
+  try {
+    const res = await fetch(`${API}/api/blocks/${userId}`, { method: "DELETE", headers: authHeader() });
+    return res.ok;
+  } catch { return false; }
+}
+const fetchBlockedUsers = () =>
+  fetch(`${API}/api/blocks`, { headers: authHeader(), signal: AbortSignal.timeout(5000) })
+    .then(r => r.ok ? r.json() : []).catch(() => []);
+const confirmBlock = name => window.confirm(tm('block_confirm', { name: name || tm('this_player') }));
 
 // GPS works on HTTPS and on localhost (dev); on native platform it's always available
 const GPS_NEEDS_HTTPS =
@@ -61,6 +105,12 @@ const SPORTS = [
   { id:"volleyball", label:"Volleyball", emoji:"🏐", color:"#fb923c" },
 ];
 
+// Sports offered as map filters: those of the terrain types the server shows (visibility rules
+// in rvf-backend/visibility.js) — city-stades (football + basket), basket courts, tennis courts.
+// Other sports can still appear on a terrain (a city-stade also listing volley), just not as a filter.
+const MAP_SPORT_IDS = ["football","basketball","tennis"];
+const MAP_SPORTS    = SPORTS.filter(s=>MAP_SPORT_IDS.includes(s.id));
+
 const LEVELS     = ["Débutant","Amateur","Intermédiaire","Confirmé","Expert"];
 const LEVEL_KEYS = ["beginner","amateur","intermediate","confirmed","expert"];
 const DAYS       = ["mon","tue","wed","thu","fri","sat","sun"];
@@ -72,57 +122,28 @@ const SURF_KEYS = {
 };
 
 
-const TEAMS_DATA = [
-  { id:1, name:"Les Aigles FC",  sport:"football",   open:true,  level:"Amateur",       avatar:"🦅", captainId:"u1", city:"Paris"   },
-  { id:2, name:"Slam Dunkers",   sport:"basketball", open:true,  level:"Intermédiaire", avatar:"🏀", captainId:"u2", city:"Paris"   },
-  { id:3, name:"Ace Club",       sport:"tennis",     open:false, level:"Confirmé",      avatar:"🎾", captainId:"u3", city:"Berlin"  },
-  { id:4, name:"Bulldogs Rugby", sport:"rugby",      open:true,  level:"Senior",        avatar:"🏉", captainId:"u4", city:"Londres" },
-  { id:5, name:"FC Parisiens",   sport:"football",   open:true,  level:"Intermédiaire", avatar:"⚽", captainId:"u6", city:"Paris"   },
-];
 
-// Seeded roster per team (mutable — accepted requests are appended)
-const ROSTER = {
-  1: [
-    { id:"u1", name:"Alex Martin", city:"Paris",  level:"Intermédiaire", captain:true },
-    { id:"u2", name:"Lucas M.",    city:"Paris",  level:"Amateur" },
-    { id:"u4", name:"Tom B.",      city:"Londres",level:"Intermédiaire" },
-    { id:"u5", name:"Jade R.",     city:"Rio",    level:"Expert" },
-  ],
-  2: [
-    { id:"u2", name:"Lucas M.",    city:"Paris",  level:"Amateur",       captain:true },
-    { id:"u7", name:"Noé V.",      city:"Tokyo",  level:"Amateur" },
-  ],
-  3: [
-    { id:"u3", name:"Sara K.",     city:"Berlin", level:"Confirmé",      captain:true },
-    { id:"u6", name:"Carlos M.",   city:"Madrid", level:"Confirmé" },
-    { id:"u1", name:"Alex Martin", city:"Paris",  level:"Intermédiaire" },
-  ],
-  4: [
-    { id:"u4", name:"Tom B.",      city:"Londres",level:"Intermédiaire", captain:true },
-    { id:"u5", name:"Jade R.",     city:"Rio",    level:"Expert" },
-    { id:"u2", name:"Lucas M.",    city:"Paris",  level:"Amateur" },
-  ],
-  5: [
-    { id:"u6", name:"Carlos M.",   city:"Madrid", level:"Confirmé",      captain:true },
-    { id:"u7", name:"Noé V.",      city:"Tokyo",  level:"Amateur" },
-    { id:"u4", name:"Tom B.",      city:"Londres",level:"Intermédiaire" },
-  ],
+// Client-only roster, filled by accepted join requests (FEATURES.teamJoinRequests). No demo players.
+const ROSTER = {};
+
+const SEED_PLAYERS = []; // no fake players (used by the hidden Inviter / Dispo tabs)
+
+const PAST_MATCHES = []; // no match history until matches are stored server-side
+
+// Features whose data is not stored on the server yet (memory of the phone only: lost on close,
+// never received by the other player). Hidden until a backend exists — the code is kept:
+// set one to true to bring that feature back.
+const FEATURES = {
+  matchInvites:     false, // invite players to a terrain (terrain "Inviter" tab, "Matchs" tab of the 🤝 panel)
+  bookings:         false, // slot booking (terrain "Réserver" tab, "Terrains visités" in the profile)
+  presence:         false, // "Je suis dispo" / players present (terrain "Dispo" tab)
+  terrainPhotos:    false, // terrain photos and likes (terrain "Photos" tab)
+  addTerrainPhotos: false, // photo field of the add-terrain form (sent, never displayed)
+  challenges:       false, // team vs team and friend challenges ("Défier", "Matchs" tab of Équipes)
+  teamJoinRequests: false, // join requests approved by the captain (off: open teams are joined directly via the server)
+  matchScores:      false, // post-match scores and W/L record ("Scores" tab, "Palmarès" in the profile)
+  visitMatchXP:     false, // XP for visits and matches (computed in the app only)
 };
-
-const SEED_PLAYERS = [
-  { name:"Lucas M.",  flag:"🇫🇷" },
-  { name:"Sara K.",   flag:"🇩🇪" },
-  { name:"Tom B.",    flag:"🇬🇧" },
-  { name:"Jade R.",   flag:"🇧🇷" },
-  { name:"Noé V.",    flag:"🇯🇵" },
-  { name:"Carlos M.", flag:"🇪🇸" },
-];
-
-const PAST_MATCHES = [
-  { id:"pm1", fromTeamId:1, fromTeamName:"Les Aigles FC", fromTeamAvatar:"🦅", toTeamId:4, toTeamName:"Bulldogs Rugby", toTeamAvatar:"🏉", sport:"football", date:"15 mai", terrainName:"Stade Charléty",    terrainCity:"Paris", scoreFrom:3, scoreTo:1 },
-  { id:"pm2", fromTeamId:5, fromTeamName:"FC Parisiens",  fromTeamAvatar:"⚽", toTeamId:1, toTeamName:"Les Aigles FC",  toTeamAvatar:"🦅", sport:"football", date:"28 avr", terrainName:"Terrain Ladoumègue", terrainCity:"Paris", scoreFrom:2, scoreTo:1 },
-  { id:"pm3", fromTeamId:1, fromTeamName:"Les Aigles FC", fromTeamAvatar:"🦅", toTeamId:2, toTeamName:"Slam Dunkers",  toTeamAvatar:"🏀", sport:"football", date:"10 avr", terrainName:"Stade Charléty",    terrainCity:"Paris", scoreFrom:2, scoreTo:2 },
-];
 
 const REFERRAL_LEVELS = [
   { level:1, name:"Recrue",      min:0,  badge:"",   color:"#888888" },
@@ -321,14 +342,24 @@ CHAT.loadThread = async (myId, otherId) => {
     CHAT.notify();
   } catch {}
 };
+// Why the last message could not be sent, per conversation (shown under the thread)
+CHAT.sendError = {};
+const DM_SEND_ERRORS = ["blocked","recipient_unavailable","user_not_found"];
 CHAT.send = async (from, to, text) => {
+  const convId = CHAT.cid(from, to);
   try {
     const res = await fetch(`${API}/api/messages/${to}`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json', ...authHeader() },
       body: JSON.stringify({ content: text }),
     });
-    if (!res.ok) return;
+    if (!res.ok) {
+      const d = await res.json().catch(() => ({}));
+      CHAT.sendError[convId] = tm(DM_SEND_ERRORS.includes(d.error) ? 'dm_err_' + d.error : 'dm_err_failed');
+      CHAT.notify();
+      return;
+    }
+    delete CHAT.sendError[convId];
     const msg = await res.json();
     const id = CHAT.cid(from,to);
     CHAT.convs[id] = [...(CHAT.convs[id]||[]), msg];
@@ -498,45 +529,6 @@ MATCH_REQ.hasPendingFriend = (fromUserId, toUserId) =>
 MATCH_REQ.friendChallengesFor = userId =>
   MATCH_REQ.list.filter(r => r.isFriend && r.toUserId===userId && r.status==="pending");
 
-// ─── SEED ─────────────────────────────────────────────────────────────────────
-setTimeout(() => {
-  INV.send({from:"Lucas M.", to:"Alex Martin", terrainId:3, terrainName:"Playground Pigalle", sport:"basketball", day:"sat", hour:"14h", note:"On fait une partie ? On est déjà 3 🏀"});
-  INV.send({from:"Carlos M.",to:"Alex Martin", terrainId:1, terrainName:"Stade Charléty",    sport:"football",   day:"sun", hour:"10h", note:"Match amical dimanche matin ⚽"});
-  // Historique visites Alex Martin (demo)
-  BOOK.add({ user:"Alex Martin", terrainId:1, day:"mon", hour:"18h", note:"" });
-  BOOK.add({ user:"Alex Martin", terrainId:3, day:"sat", hour:"14h", note:"" });
-  BOOK.add({ user:"Alex Martin", terrainId:2, day:"wed", hour:"10h", note:"" });
-  BOOK.add({ user:"Alex Martin", terrainId:7, day:"thu", hour:"20h", note:"" });
-  BOOK.add({ user:"Alex Martin", terrainId:11, day:"sun", hour:"12h", note:"" });
-  // Score requests for past slots
-  MATCH_SCORE.add({ terrainId:1,  terrainName:"Stade Charléty",     terrainSport:"football",   day:"mon", hour:"18h", participants:["Alex Martin","Lucas M.","Carlos M.","Sara K.","Tom B."] });
-  MATCH_SCORE.add({ terrainId:3,  terrainName:"Playground Pigalle",  terrainSport:"basketball", day:"sat", hour:"14h", participants:["Alex Martin","Lucas M.","Jade R.","Noé V."] });
-  MATCH_SCORE.add({ terrainId:2,  terrainName:"Court Lenglen",       terrainSport:"tennis",     day:"wed", hour:"10h", participants:["Alex Martin","Sara K."] });
-  // Simulated join request: Jade R. wants to join Les Aigles FC (captain = u1 = demo account)
-  TEAM_REQ.send({ fromUserId:"u5", fromName:"Jade R.", teamId:1, teamName:"Les Aigles FC", sport:"football", captainId:"u1", message:"Salut ! Je voudrais rejoindre votre équipe, j'ai 5 ans d'expérience en football 🦅⚽" });
-  // Simulated join request: Carlos M. also wants to join Les Aigles FC
-  TEAM_REQ.send({ fromUserId:"u6", fromName:"Carlos M.", teamId:1, teamName:"Les Aigles FC", sport:"football", captainId:"u1", message:"Bonjour, intéressé pour rejoindre l'équipe ! Je joue milieu de terrain." });
-  // Seeded match challenge: FC Parisiens defies Les Aigles FC
-  MATCH_REQ.send({ fromTeamId:5, fromTeamName:"FC Parisiens", fromCaptainId:"u6", fromCaptainName:"Carlos M.", toTeamId:1, toTeamName:"Les Aigles FC", toCaptainId:"u1", sport:"football", day:"sat", hour:"16h", terrainId:1, terrainName:"Stade Charléty", terrainCity:"Paris", message:"Salut les Aigles ! On vous défie pour un match amical ⚔️⚽" });
-  // Team chat seeds
-  const t0 = Date.now();
-  TEAM_CHAT.byTeam[1] = [
-    { id:"tc1_1", userId:"u2", from:"Lucas M.",    text:"Salut les Aigles ! ⚽ On a match samedi, tout le monde dispo ?", ts:new Date(t0-7200000).toISOString() },
-    { id:"tc1_2", userId:"u4", from:"Tom B.",      text:"Présent ! 💪", ts:new Date(t0-6900000).toISOString() },
-    { id:"tc1_3", userId:"u5", from:"Jade R.",     text:"Moi aussi, j'arrive de Rio la semaine prochaine 🌊", ts:new Date(t0-6600000).toISOString() },
-    { id:"tc1_4", userId:"u1", from:"Alex Martin", text:"Super, je réserve le terrain 🏟️", ts:new Date(t0-6300000).toISOString() },
-    { id:"tc1_5", userId:"u2", from:"Lucas M.",    text:"Génial, à samedi alors 🤝", ts:new Date(t0-6000000).toISOString() },
-  ];
-  TEAM_CHAT.byTeam[3] = [
-    { id:"tc3_1", userId:"u3", from:"Sara K.",    text:"Training demain 10h au Court Lenglen 🎾", ts:new Date(t0-3600000).toISOString() },
-    { id:"tc3_2", userId:"u6", from:"Carlos M.", text:"OK je serai là, j'ai de nouvelles balles 😄", ts:new Date(t0-3300000).toISOString() },
-    { id:"tc3_3", userId:"u3", from:"Sara K.",   text:"Parfait ! Alex tu viens aussi ?", ts:new Date(t0-3000000).toISOString() },
-  ];
-  // Alex has read team 1 fully; in team 3 he's seen only the first message
-  TEAM_CHAT.lastRead[1] = { u1: new Date(t0-5900000).toISOString() };
-  TEAM_CHAT.lastRead[3] = { u1: new Date(t0-3500000).toISOString() };
-  TEAM_CHAT.notify();
-}, 300);
 
 // Returns all sport IDs for a terrain (handles legacy single-string and new array)
 const terrainSports = t => (t.sports?.length ? t.sports : [t.sport]).filter(Boolean);
@@ -807,6 +799,7 @@ function RegisterScreen({ onSuccess, goBack }) {
   const [timer,setTimer]         = useState(0);
   const timerRef = useRef();
   const [f, setF] = useState({ name:"",email:"",pwd:"",confirm:"",city:"",phone:"",level:"Amateur",sports:[] });
+  const [acceptTerms, setAcceptTerms] = useState(false);
   const set = (k,v) => setF(p=>({...p,[k]:v}));
   const toggleSport = id => set("sports", f.sports.includes(id)?f.sports.filter(x=>x!==id):[...f.sports,id]);
 
@@ -831,11 +824,12 @@ function RegisterScreen({ onSuccess, goBack }) {
     if (!f.city.trim())    e.city=t('auth.city_required');
     if (!f.sports.length)  e.sports=t('auth.sports_required');
     if (!f.phone)          e.phone=t('auth.phone_required');
+    if (!acceptTerms)      e.terms=tm('terms_required');
     setErr(e);
     if (Object.keys(e).length) return;
        setLoading(true);
     try {
-      onSuccess(await register({ name:f.name,email:f.email,password:f.pwd,city:f.city,level:f.level,sports:f.sports,phone:f.phone,bio:"",verified:true }));
+      onSuccess(await register({ name:f.name,email:f.email,password:f.pwd,city:f.city,level:f.level,sports:f.sports,phone:f.phone,bio:"",verified:true,acceptTerms:true }));
     } catch(m) { setApiErr(m?.message||m); }
     finally { setLoading(false); }
   };
@@ -892,6 +886,16 @@ function RegisterScreen({ onSuccess, goBack }) {
                 <div style={{display:"flex",flexWrap:"wrap",gap:7}}>
                   {LEVELS.map((l,i)=><Chip key={l} active={f.level===l} onClick={()=>set("level",l)} color={C.purple}>{t('levels.'+LEVEL_KEYS[i])}</Chip>)}
                 </div>
+              </div>
+              <div>
+                <label style={{display:"flex",gap:10,alignItems:"flex-start",fontSize:12,color:C.text,cursor:"pointer",lineHeight:1.5}}>
+                  <input type="checkbox" checked={acceptTerms} onChange={e=>setAcceptTerms(e.target.checked)} style={{marginTop:2}}/>
+                  <span><Trans i18nKey="mod.register_terms" components={{
+                    cgu: <a href={LEGAL_CGU_URL} target="_blank" rel="noreferrer" style={{color:C.accent}}/>,
+                    privacy: <a href={LEGAL_PRIVACY_URL} target="_blank" rel="noreferrer" style={{color:C.accent}}/>,
+                  }}/></span>
+                </label>
+                {err.terms && <span style={{fontSize:11,color:C.red,marginTop:5,display:"block"}}>{err.terms}</span>}
               </div>
              <Btn onClick={sendSMS} loading={sending} variant="solid">📱 {t('auth.register_btn')}</Btn>  
             </div>
@@ -1348,7 +1352,7 @@ function AddTerrainModal({ user, onAdd, onClose, initialLat, initialLng, terrain
               ))}
             </div>
             {/* Photos */}
-            <div>
+            {FEATURES.addTerrainPhotos && <div>
               <label style={{fontSize:11,fontWeight:700,color:C.sub,textTransform:"uppercase",letterSpacing:1,display:"block",marginBottom:8}}>{t('add_terrain.photos')}</label>
               <div style={{display:"grid",gridTemplateColumns:"repeat(3,1fr)",gap:8}}>
                 {photos.map((src,i)=>(
@@ -1364,7 +1368,7 @@ function AddTerrainModal({ user, onAdd, onClose, initialLat, initialLng, terrain
                 )}
               </div>
               <input ref={fileRef} type="file" accept="image/*" multiple style={{display:"none"}} onChange={upload}/>
-            </div>
+            </div>}
             {/* Preview */}
             <div style={{background:C.card2,borderRadius:10,padding:12,borderLeft:`3px solid ${primarySp?.color||C.accent}`}}>
               <div style={{fontSize:10,color:primarySp?.color||C.accent,fontWeight:700,textTransform:"uppercase",letterSpacing:1,marginBottom:4}}>{t('add_terrain.preview')}</div>
@@ -1384,7 +1388,126 @@ function AddTerrainModal({ user, onAdd, onClose, initialLat, initialLng, terrain
   );
 }
 
+// ─── MODERATION UI ────────────────────────────────────────────────────────────
+// Report a message, a profile or a user-added terrain: pick a reason, optional comment.
+function ReportModal({ target, title, onClose }) {
+  const [reason, setReason] = useState(null);
+  const [details, setDetails] = useState("");
+  const [state, setState] = useState({ sending:false, done:false, error:"" });
+  const submit = async () => {
+    if (!reason) return;
+    setState({ sending:true, done:false, error:"" });
+    const r = await reportContent(target, reason, details.trim());
+    setState({ sending:false, done:r.ok, error:r.ok ? "" : r.error });
+  };
+  return (
+    <div style={{position:"fixed",inset:0,zIndex:3000,background:"rgba(0,0,0,.8)",display:"flex",alignItems:"center",justifyContent:"center",padding:16}} onClick={onClose}>
+      <div style={{background:C.card,border:`1px solid ${C.border}`,borderRadius:16,width:"100%",maxWidth:400,padding:20}} onClick={e=>e.stopPropagation()}>
+        <div style={{fontFamily:C.head,fontWeight:700,fontSize:17,color:C.text,marginBottom:4}}>🚩 {title || tm('report')}</div>
+        {state.done ? (
+          <>
+            <div style={{fontSize:13,color:C.text,lineHeight:1.6,margin:"12px 0"}}>{tm('report_sent')}</div>
+            <Btn onClick={onClose}>OK</Btn>
+          </>
+        ) : (
+          <>
+            <div style={{fontSize:12,color:C.sub,marginBottom:12}}>{tm('report_why')}</div>
+            <div style={{display:"flex",flexDirection:"column",gap:6,marginBottom:12}}>
+              {REPORT_REASONS.map(r=>(
+                <button key={r.id} onClick={()=>setReason(r.id)}
+                  style={{textAlign:"left",padding:"10px 12px",borderRadius:10,cursor:"pointer",fontFamily:C.font,fontSize:13,fontWeight:600,
+                    background:reason===r.id?`${C.red}18`:C.card2,border:`1px solid ${reason===r.id?C.red+"88":C.border}`,color:reason===r.id?C.red:C.text}}>
+                  {reason===r.id?"● ":"○ "}{r.label}
+                </button>
+              ))}
+            </div>
+            <textarea value={details} onChange={e=>setDetails(e.target.value)} rows={2} maxLength={1000} placeholder={tm('report_details_ph')}
+              style={{width:"100%",boxSizing:"border-box",background:C.card2,border:`1px solid ${C.border}`,borderRadius:10,padding:10,color:C.text,fontSize:13,fontFamily:C.font,outline:"none",resize:"none",marginBottom:10}}/>
+            {state.error && <div style={{fontSize:12,color:C.red,marginBottom:10}}>{state.error}</div>}
+            <div style={{display:"flex",gap:8}}>
+              <Btn onClick={onClose} variant="ghost">{tm('cancel')}</Btn>
+              <Btn onClick={submit} loading={state.sending} disabled={!reason}>{tm('send')}</Btn>
+            </div>
+          </>
+        )}
+      </div>
+    </div>
+  );
+}
+
+// Small "⋯" menu next to a message or in a header: items = [{ label, onClick, danger }]
+function MoreMenu({ items, align="left", color }) {
+  const [open, setOpen] = useState(false);
+  return (
+    <div style={{position:"relative",flexShrink:0}}>
+      <button onClick={e=>{ e.stopPropagation(); setOpen(o=>!o); }} aria-label={tm('more_actions')}
+        style={{background:"none",border:"none",color:color||C.sub,cursor:"pointer",fontSize:16,padding:"2px 6px",lineHeight:1}}>⋯</button>
+      {open && (
+        <>
+          <div style={{position:"fixed",inset:0,zIndex:2000}} onClick={e=>{ e.stopPropagation(); setOpen(false); }}/>
+          <div style={{position:"absolute",top:"100%",[align]:0,zIndex:2001,background:C.card,border:`1px solid ${C.border}`,borderRadius:10,boxShadow:"0 10px 30px rgba(0,0,0,.6)",minWidth:170,overflow:"hidden"}}>
+            {items.map(it=>(
+              <button key={it.label} onClick={e=>{ e.stopPropagation(); setOpen(false); it.onClick(); }}
+                style={{display:"block",width:"100%",textAlign:"left",padding:"10px 14px",background:"none",border:"none",borderBottom:`1px solid ${C.border}`,color:it.danger?C.red:C.text,fontSize:13,cursor:"pointer",fontFamily:C.font}}>
+                {it.label}
+              </button>
+            ))}
+          </div>
+        </>
+      )}
+    </div>
+  );
+}
+
+// Shown at launch to an account that has not accepted the current CGU version
+function TermsGate({ onAccept, onRefuse }) {
+  const [checked, setChecked] = useState(false);
+  const [busy, setBusy] = useState(false);
+  return (
+    <div style={{position:"fixed",inset:0,zIndex:4000,background:C.bg,display:"flex",alignItems:"center",justifyContent:"center",padding:20}}>
+      <div style={{background:C.card,border:`1px solid ${C.border}`,borderRadius:18,maxWidth:440,width:"100%",padding:24}}>
+        <div style={{fontFamily:C.head,fontWeight:700,fontSize:20,color:C.text,marginBottom:10}}>{tm('terms_title')}</div>
+        <div style={{fontSize:13,color:C.sub,lineHeight:1.6,marginBottom:14}}>
+          {tm('terms_gate_body')}
+        </div>
+        <div style={{display:"flex",gap:14,marginBottom:14,fontSize:13}}>
+          <a href={LEGAL_CGU_URL} target="_blank" rel="noreferrer" style={{color:C.accent}}>{tm('read_cgu')}</a>
+          <a href={LEGAL_PRIVACY_URL} target="_blank" rel="noreferrer" style={{color:C.accent}}>{tm('privacy_short')}</a>
+        </div>
+        <label style={{display:"flex",gap:10,alignItems:"flex-start",fontSize:13,color:C.text,marginBottom:16,cursor:"pointer"}}>
+          <input type="checkbox" checked={checked} onChange={e=>setChecked(e.target.checked)} style={{marginTop:3}}/>
+          {tm('terms_gate_check')}
+        </label>
+        <div style={{display:"flex",gap:8}}>
+          <Btn onClick={onRefuse} variant="ghost">{tm('logout')}</Btn>
+          <Btn onClick={async()=>{ setBusy(true); await onAccept(); setBusy(false); }} loading={busy} disabled={!checked}>{tm('continue')}</Btn>
+        </div>
+      </div>
+    </div>
+  );
+}
+
 // ─── INTERACTIVE MAP ──────────────────────────────────────────────────────────
+// Last map position, kept on the phone so the next launch opens straight there.
+const MAP_VIEW_KEY = "rvf_map_view";
+const loadSavedMapView = () => {
+  try {
+    const v = JSON.parse(localStorage.getItem(MAP_VIEW_KEY) || "null");
+    if (v && Number.isFinite(v.lat) && Number.isFinite(v.lng) && Number.isFinite(v.zoom)
+        && Math.abs(v.lat) <= 85 && Math.abs(v.lng) <= 180 && v.zoom >= 2 && v.zoom <= 20) return v;
+  } catch {}
+  return null;
+};
+const saveMapView = map => {
+  const c = map.getCenter();
+  try { localStorage.setItem(MAP_VIEW_KEY, JSON.stringify({ lat:c.lat, lng:c.lng, zoom:map.getZoom() })); } catch {}
+};
+// Beyond this, a fresh GPS fix moves a map opened at its saved position
+const GPS_RECENTER_M = 2000;
+// GPS fix already applied to the map in this session — a remount (back from a terrain page)
+// must not jump back to it, only a new fix (GPS button) moves the map again
+let mapHandledUserPos = null;
+
 function InteractiveMap({ terrains, clusters, onSelect, userPos, onMapClick, pinPos, onMapReady, onViewportChange }) {
   const {t: tr, i18n} = useTranslation();
   const wrapRef      = useRef(null);
@@ -1394,6 +1517,9 @@ function InteractiveMap({ terrains, clusters, onSelect, userPos, onMapClick, pin
   const iconCacheRef    = useRef(new Map());
   const userDotRef   = useRef(null);
   const pinMarkerRef = useRef(null);
+  const hadSavedViewRef = useRef(false);
+  const onSelectRef  = useRef(onSelect);
+  useEffect(() => { onSelectRef.current = onSelect; }, [onSelect]);
   const onMapClickRef = useRef(onMapClick);
   useEffect(() => { onMapClickRef.current = onMapClick; }, [onMapClick]);
   const onViewportChangeRef = useRef(onViewportChange);
@@ -1405,8 +1531,12 @@ function InteractiveMap({ terrains, clusters, onSelect, userPos, onMapClick, pin
   // Init map once
   useEffect(() => {
     if (!wrapRef.current || mapRef.current) return;
-    const center = userPos ? [userPos.lat, userPos.lng] : [20, 10];
-    const zoom   = userPos ? 10 : 2;
+    // Saved position first: the map opens where it was left and loads that zone at once,
+    // without waiting for the GPS. First launch (nothing saved): previous behaviour.
+    const saved  = loadSavedMapView();
+    hadSavedViewRef.current = !!saved;
+    const center = saved ? [saved.lat, saved.lng] : userPos ? [userPos.lat, userPos.lng] : [20, 10];
+    const zoom   = saved ? saved.zoom : userPos ? 10 : 2;
     const map = L.map(wrapRef.current, { center, zoom, zoomControl: true });
     L.tileLayer(`https://basemaps.cartocdn.com/dark_all/{z}/{x}/{y}{r}.png${CARTO_API_KEY ? `?key=${CARTO_API_KEY}` : ''}`, {
       attribution: '© <a href="https://www.openstreetmap.org/copyright">OSM</a> © <a href="https://carto.com/attributions">CARTO</a>',
@@ -1421,6 +1551,7 @@ function InteractiveMap({ terrains, clusters, onSelect, userPos, onMapClick, pin
       if (onMapClickRef.current) onMapClickRef.current({ lat: e.latlng.lat, lng: e.latlng.lng });
     });
     const reportViewport = () => {
+      saveMapView(map);
       if (!onViewportChangeRef.current) return;
       const b = map.getBounds();
       onViewportChangeRef.current({
@@ -1452,6 +1583,16 @@ function InteractiveMap({ terrains, clusters, onSelect, userPos, onMapClick, pin
     });
     userDotRef.current = L.marker([userPos.lat, userPos.lng], { icon, zIndexOffset:1000 })
       .bindPopup(`<b>${tr('map.my_position')}</b>`).addTo(map);
+    if (userPos === mapHandledUserPos) return; // already applied (remount): keep the current view
+    const firstFix = mapHandledUserPos === null;
+    mapHandledUserPos = userPos;
+    if (firstFix && hadSavedViewRef.current) {
+      // Opened at the saved position: only move if the user is now elsewhere, without animation
+      if (map.getCenter().distanceTo([userPos.lat, userPos.lng]) > GPS_RECENTER_M) {
+        map.setView([userPos.lat, userPos.lng], map.getZoom(), { animate: false });
+      }
+      return;
+    }
     map.setView([userPos.lat, userPos.lng], 10);
   }, [userPos]);
 
@@ -1475,24 +1616,31 @@ function InteractiveMap({ terrains, clusters, onSelect, userPos, onMapClick, pin
     clusterDotsRef.current.forEach(m => m.remove());
     clusterDotsRef.current = [];
     (clusters||[]).forEach(c => {
+      // A cluster of one terrain: the server sends the terrain, show it like any terrain marker
+      if (c.count === 1 && c.terrain?.lat && c.terrain?.lng) {
+        const m = buildTerrainMarker(c.terrain);
+        m.addTo(map);
+        clusterDotsRef.current.push(m);
+        return;
+      }
       const radius = 10 + Math.min(14, Math.round(Math.log2(c.count + 1) * 3));
       const size = radius * 2;
       const dot = L.marker([c.lat, c.lng], { icon: L.divIcon({
         html: `<div style="width:${size}px;height:${size}px;border-radius:50%;background:${C.accent};border:2px solid #06090f;box-shadow:0 3px 8px rgba(0,0,0,.6);display:flex;align-items:center;justify-content:center;color:#06090f;font-weight:800;font-size:12px;font-family:${C.font}">${c.count}</div>`,
         iconSize:[size,size], iconAnchor:[size/2,size/2], className:"",
       })});
+      // Tap on a bubble: zoom 2 levels in, centred on it. The event stops here, the map never sees it.
+      dot.on("click", e => {
+        if (e.originalEvent) L.DomEvent.stop(e.originalEvent);
+        map.setView([c.lat, c.lng], Math.min(map.getZoom() + 2, map.getMaxZoom()));
+      });
       dot.addTo(map);
       clusterDotsRef.current.push(dot);
     });
-  }, [clusters]);
+  }, [clusters]); // eslint-disable-line react-hooks/exhaustive-deps
 
-  // Terrain markers — update when terrains list changes
-  useEffect(() => {
-    const cg = clusterGroupRef.current;
-    if (!cg) return;
-    cg.clearLayers();
-    terrains.forEach(t => {
-      if (!t.lat || !t.lng) return;
+  // Builds the marker of one terrain: sport icon, popup, "see terrain" button
+  const buildTerrainMarker = t => {
       const tSports = terrainSports(t).map(id=>SPORTS.find(s=>s.id===id)).filter(Boolean);
       const sp    = tSports[0];
       const cacheKey = `${sp?.id || 'default'}:${tSports.length}`;
@@ -1529,11 +1677,21 @@ function InteractiveMap({ terrains, clusters, onSelect, userPos, onMapClick, pin
       }, { maxWidth:240, minWidth:200 });
       marker.on("popupopen", () => {
         const btn = document.getElementById(`rvfbtn-${t.id}`);
-        if (btn) btn.onclick = () => onSelect(t);
+        if (btn) btn.onclick = () => onSelectRef.current(t);
       });
-      cg.addLayer(marker);
+      return marker;
+  };
+
+  // Terrain markers — update when terrains list changes
+  useEffect(() => {
+    const cg = clusterGroupRef.current;
+    if (!cg) return;
+    cg.clearLayers();
+    terrains.forEach(t => {
+      if (!t.lat || !t.lng) return;
+      cg.addLayer(buildTerrainMarker(t));
     });
-  }, [terrains, onSelect]);
+  }, [terrains]); // eslint-disable-line react-hooks/exhaustive-deps
 
   return (
     <div style={{position:"absolute",inset:0}}>
@@ -1555,7 +1713,9 @@ function MapView({ onSelect, terrains, clusters, onViewportChange, user, onAddTe
   const [filterByProfile, setFilterByProfile] = useState(true);
   const mapInstanceRef = useRef(null);
 
-  const profileSports = user?.sports?.length ? user.sports : null;
+  // Profile sports that the map can actually show; none of them → no profile filter
+  const mapProfileSports = (user?.sports||[]).filter(id=>MAP_SPORT_IDS.includes(id));
+  const profileSports = mapProfileSports.length ? mapProfileSports : null;
   const sp = id => SPORTS.find(s=>s.id===id);
   const filtered = terrains.filter(t =>
     (!filterByProfile || !profileSports || profileSports.some(sid => terrainSports(t).includes(sid))) &&
@@ -1609,12 +1769,6 @@ function MapView({ onSelect, terrains, clusters, onViewportChange, user, onAddTe
     setTimeout(()=>setToast(null), 4000);
   };
 
-  const handleMapClick = useCallback(pos => {
-    if (placementMode) return;
-    setMapClickPos(pos);
-    setShowAdd(true);
-  }, [placementMode]);
-
   const closeAdd = () => { setShowAdd(false); setMapClickPos(null); };
 
   const enterPlacementMode = () => { setViewMode("map"); setPlacementMode(true); };
@@ -1649,7 +1803,7 @@ function MapView({ onSelect, terrains, clusters, onViewportChange, user, onAddTe
           <span style={{fontSize:12,color:C.sub,flexShrink:0,whiteSpace:"nowrap"}}>
             <span style={{color:C.accent,fontWeight:700}}>{displayCount}</span> {tr('map.terrains', {count: displayCount})}
           </span>
-          <button onClick={()=>setShowAdd(true)} style={{background:C.accent,border:"none",borderRadius:8,padding:"7px 12px",color:"#06090f",fontSize:12,fontWeight:700,cursor:"pointer",fontFamily:C.font,flexShrink:0}}>{tr('map.add')}</button>
+          <button onClick={enterPlacementMode} style={{background:C.accent,border:"none",borderRadius:8,padding:"7px 12px",color:"#06090f",fontSize:12,fontWeight:700,cursor:"pointer",fontFamily:C.font,flexShrink:0}}>{tr('map.add')}</button>
           <button onClick={gpsError!==4?onRequestGps:undefined} disabled={gpsLoading||gpsError===4}
             title={gpsLoading?tr('map.activate_gps'):gpsError===4?tr('map.gps_http_title'):gpsError===1?tr('map.gps_denied'):gpsError===2?tr('map.gps_unavailable'):gpsError===3?tr('map.gps_timeout_title'):userPos?tr('map.gps_active'):tr('map.activate_gps')}
             style={{background:gpsLoading?`${C.accent}15`:gpsError===4?`${C.accent}10`:gpsError?`${C.red}18`:userPos?`${C.accent}15`:C.card2,border:`1px solid ${gpsLoading?C.accent+"55":gpsError===4?C.accent+"40":gpsError?C.red+"55":userPos?C.accent+"55":C.border}`,borderRadius:8,padding:"7px 10px",color:gpsLoading?C.accent:gpsError===4?C.accent:gpsError?C.red:userPos?C.accent:C.sub,fontSize:15,cursor:gpsLoading||gpsError===4?"default":"pointer",flexShrink:0,display:"flex",alignItems:"center",gap:4}}>
@@ -1720,7 +1874,7 @@ function MapView({ onSelect, terrains, clusters, onViewportChange, user, onAddTe
             </button>
           )}
           <Chip sm active={filter==="all"} onClick={()=>setFilter("all")}>{tr('map.all')}</Chip>
-          {(filterByProfile && profileSports ? SPORTS.filter(s=>profileSports.includes(s.id)) : SPORTS).map(s=><Chip sm key={s.id} active={filter===s.id} onClick={()=>setFilter(s.id)} color={s.color}><SportEmoji sport={s} size={11}/> {s.label}</Chip>)}
+          {(filterByProfile && profileSports ? MAP_SPORTS.filter(s=>profileSports.includes(s.id)) : MAP_SPORTS).map(s=><Chip sm key={s.id} active={filter===s.id} onClick={()=>setFilter(s.id)} color={s.color}><SportEmoji sport={s} size={11}/> {s.label}</Chip>)}
         </div>
       </div>
 
@@ -1763,7 +1917,7 @@ function MapView({ onSelect, terrains, clusters, onViewportChange, user, onAddTe
         </div>
       ) : (
         <div style={{flex:1,position:"relative",minHeight:0}}>
-          <InteractiveMap terrains={filtered} clusters={clusters} onViewportChange={onViewportChange} onSelect={onSelect} userPos={userPos} onMapClick={handleMapClick} pinPos={placementMode?null:mapClickPos} onMapReady={m=>{mapInstanceRef.current=m;}}/>
+          <InteractiveMap terrains={filtered} clusters={clusters} onViewportChange={onViewportChange} onSelect={onSelect} userPos={userPos} pinPos={placementMode?null:mapClickPos} onMapReady={m=>{mapInstanceRef.current=m;}}/>
           {placementMode ? (
             <>
               {/* Crosshair pin — tip at map center */}
@@ -1794,11 +1948,6 @@ function MapView({ onSelect, terrains, clusters, onViewportChange, user, onAddTe
               <button onClick={enterPlacementMode} style={{position:"absolute",bottom:60,right:16,zIndex:500,background:C.accent,border:"none",borderRadius:30,padding:"12px 20px",color:"#06090f",fontSize:13,fontWeight:800,cursor:"pointer",fontFamily:C.font,boxShadow:`0 4px 24px ${C.accent}66`,display:"flex",alignItems:"center",gap:8,whiteSpace:"nowrap"}}>
                 📍 {tr('map.place_stadium')}
               </button>
-              {!mapClickPos && (
-                <div style={{position:"absolute",bottom:16,left:"50%",transform:"translateX(-50%)",zIndex:500,background:"rgba(6,9,15,.88)",backdropFilter:"blur(8px)",border:`1px solid ${C.accent}44`,borderRadius:20,padding:"7px 16px",fontSize:11,color:C.sub,whiteSpace:"nowrap",pointerEvents:"none"}}>
-                  {tr('map.tap_to_pin')}
-                </div>
-              )}
             </>
           )}
         </div>
@@ -1811,169 +1960,15 @@ function MapView({ onSelect, terrains, clusters, onViewportChange, user, onAddTe
 }
 
 // ─── TERRAIN DETAIL TABS ──────────────────────────────────────────────────────
-function ItineraryTab({ terrain, sp }) {
-  const {t} = useTranslation();
-  const [status,setStatus]   = useState("idle");
-  const [pos,setPos]         = useState(null);
-  const [mode,setMode]       = useState("walking");
-  const [result,setResult]   = useState(null);
-  const [city,setCity]       = useState("");
-  const [cityErr,setCityErr] = useState("");
-  const [showManual,setShowManual] = useState(false);
-
-  const MODES = [
-    { id:"walking", icon:"🚶", label:t('terrain.mode_walking') },
-    { id:"driving", icon:"🚗", label:t('terrain.mode_driving') },
-    { id:"transit", icon:"🚇", label:t('terrain.mode_transit') },
-  ];
-
-  const calcRoute = (p, m) => {
-    if (!terrain.lat||!terrain.lng) { setResult({dur:"N/A",dist:"?",steps:[t('terrain.gps_coords_unavailable')],mins:0}); return; }
-    const d = haversine(p.lat,p.lng,terrain.lat,terrain.lng);
-    const km = d.toFixed(1);
-    let mins, steps;
-    if (m==="walking")  { mins=Math.round(d/5*60);  steps=[`🚶 ${km} km`,`📍 ${terrain.name}`]; }
-    else if (m==="driving") { mins=Math.round(d/40*60); steps=[`🚗 ${terrain.city}`,`🛣️ ${km} km`,`📍 ${terrain.name}`]; }
-    else { mins=Math.round(d/20*60); steps=[`🚇 ${km} km → ${terrain.city}`,`📍 ${terrain.name}`]; }
-    const h=Math.floor(mins/60), min=mins%60;
-    setResult({ dur:h>0?`${h}h${min>0?min+"min":""}`:mins+" min", dist:km, steps, mins });
-  };
-
-  const locate = async () => {
-    setStatus("locating"); setShowManual(false);
-    if (Capacitor.isNativePlatform()) {
-      try {
-        const perm = await Geolocation.requestPermissions();
-        if (perm.location === "denied") { setStatus("error"); return; }
-        const p = await Geolocation.getCurrentPosition({ timeout: 6000 });
-        const pos = { lat: p.coords.latitude, lng: p.coords.longitude };
-        setPos(pos); setStatus("ready"); calcRoute(pos, mode);
-      } catch { setStatus("error"); }
-      return;
-    }
-    if (!navigator.geolocation) { setStatus("error"); return; }
-    navigator.geolocation.getCurrentPosition(
-      p => { const pos={lat:p.coords.latitude,lng:p.coords.longitude}; setPos(pos); setStatus("ready"); calcRoute(pos,mode); },
-      () => setStatus("error"),
-      { timeout:6000 }
-    );
-  };
-
-  const locateCity = () => {
-    const key = city.trim().toLowerCase();
-    const match = Object.entries(CITIES).find(([k]) => k.includes(key)||key.includes(k));
-    if (!match) { setCityErr(t('terrain.city_not_found_hint')); return; }
-    setCityErr("");
-    const p = { lat:match[1][0], lng:match[1][1] };
-    setPos(p); setStatus("ready"); calcRoute(p,mode);
-  };
-
-  const changeMode = m => { setMode(m); if(pos) calcRoute(pos,m); };
-
-  return (
-    <div style={{display:"flex",flexDirection:"column",gap:14}}>
-      {/* Mode selector */}
-      <div style={{display:"flex",gap:8}}>
-        {MODES.map(m=>(
-          <button key={m.id} onClick={()=>changeMode(m.id)} style={{flex:1,padding:"10px 8px",borderRadius:10,cursor:"pointer",fontFamily:C.font,fontWeight:600,fontSize:12,background:mode===m.id?`${sp?.color}20`:C.card2,outline:`2px solid ${mode===m.id?sp?.color:C.border}`,border:"none",color:mode===m.id?sp?.color:C.sub}}>
-            {m.icon} {m.label}
-          </button>
-        ))}
-      </div>
-
-      {status==="idle" && (
-        <div style={{display:"flex",flexDirection:"column",gap:10}}>
-          <button onClick={locate} style={{width:"100%",padding:"14px",borderRadius:12,background:`${sp?.color}20`,border:`2px solid ${sp?.color}50`,color:sp?.color,fontSize:14,fontWeight:700,cursor:"pointer",fontFamily:C.font}}>
-            📍 {t('terrain.use_gps')}
-          </button>
-          <button onClick={()=>setShowManual(p=>!p)} style={{width:"100%",padding:"11px",borderRadius:10,background:C.card2,border:`1px solid ${C.border}`,color:C.sub,fontSize:13,fontWeight:600,cursor:"pointer",fontFamily:C.font}}>
-            ✍️ {t('terrain.enter_city_manual')}
-          </button>
-          {showManual && (
-            <div style={{background:C.card,border:`1px solid ${C.accent}44`,borderRadius:12,padding:14,display:"flex",flexDirection:"column",gap:10}}>
-              <div style={{display:"flex",gap:8}}>
-                <input value={city} onChange={e=>{setCity(e.target.value);setCityErr("");}} onKeyDown={e=>e.key==="Enter"&&locateCity()} placeholder={t('terrain.city_route_placeholder')} autoFocus
-                  style={{flex:1,background:C.card2,border:`1.5px solid ${cityErr?C.red:C.border}`,borderRadius:9,padding:"10px 12px",color:C.text,fontSize:13,outline:"none",fontFamily:C.font}}/>
-                <button onClick={locateCity} style={{background:C.accent,border:"none",borderRadius:9,padding:"10px 16px",color:"#06090f",fontSize:13,fontWeight:700,cursor:"pointer",fontFamily:C.font}}>→</button>
-              </div>
-              {cityErr && <span style={{fontSize:11,color:C.red}}>{cityErr}</span>}
-              <div style={{display:"flex",flexWrap:"wrap",gap:6}}>
-                {["Paris","Lyon","Marseille","Londres","Madrid","Tokyo","New York","Dubai"].map(c=>(
-                  <button key={c} onClick={()=>{setCity(c);setCityErr("");}} style={{padding:"4px 10px",borderRadius:6,background:city===c?C.aLow:C.card2,border:`1px solid ${city===c?C.accent:C.border}`,color:city===c?C.accent:C.sub,fontSize:11,fontWeight:600,cursor:"pointer",fontFamily:C.font}}>{c}</button>
-                ))}
-              </div>
-            </div>
-          )}
-        </div>
-      )}
-
-      {status==="locating" && (
-        <div style={{textAlign:"center",padding:24,color:C.sub,fontSize:13}}>
-          <div style={{fontSize:36,marginBottom:10}}>🌐</div>{t('terrain.gps_locating')}
-        </div>
-      )}
-
-      {status==="error" && (
-        <div style={{background:"rgba(255,107,107,.08)",border:"1px solid rgba(255,107,107,.25)",borderRadius:14,padding:18,display:"flex",flexDirection:"column",gap:12}}>
-          <div style={{display:"flex",gap:12}}>
-            <div style={{fontSize:28}}>🔒</div>
-            <div>
-              <div style={{fontSize:14,fontWeight:700,color:C.red,marginBottom:4}}>{t('terrain.gps_blocked_title')}</div>
-              <div style={{fontSize:12,color:C.sub,lineHeight:1.6}}>{t('terrain.enter_city_below')}</div>
-            </div>
-          </div>
-          <div style={{display:"flex",gap:8}}>
-            <input value={city} onChange={e=>{setCity(e.target.value);setCityErr("");}} onKeyDown={e=>e.key==="Enter"&&locateCity()} placeholder={t('terrain.city_route_placeholder')} autoFocus
-              style={{flex:1,background:C.card2,border:`1.5px solid ${cityErr?C.red:C.border}`,borderRadius:9,padding:"10px 12px",color:C.text,fontSize:14,outline:"none",fontFamily:C.font}}/>
-            <button onClick={locateCity} style={{background:C.accent,border:"none",borderRadius:9,padding:"10px 18px",color:"#06090f",fontSize:14,fontWeight:700,cursor:"pointer",fontFamily:C.font}}>→</button>
-          </div>
-          {cityErr && <span style={{fontSize:11,color:C.red}}>{cityErr}</span>}
-          <div style={{display:"flex",flexWrap:"wrap",gap:6}}>
-            {["Paris","Lyon","Marseille","Bordeaux","Lille","Londres","Madrid","Tokyo"].map(c=>(
-              <button key={c} onClick={()=>{setCity(c);setCityErr("");}} style={{padding:"5px 11px",borderRadius:7,background:city===c?C.aLow:C.card2,border:`1px solid ${city===c?C.accent:C.border}`,color:city===c?C.accent:C.sub,fontSize:12,fontWeight:600,cursor:"pointer",fontFamily:C.font}}>{c}</button>
-            ))}
-          </div>
-          <button onClick={locate} style={{background:"none",border:`1px solid ${C.border}`,borderRadius:8,padding:"8px",color:C.sub,fontSize:12,cursor:"pointer",fontFamily:C.font}}>🔄 {t('terrain.retry_gps')}</button>
-        </div>
-      )}
-
-      {status==="ready" && result && (
-        <div style={{display:"flex",flexDirection:"column",gap:10}}>
-          <div style={{background:C.aLow,border:`1px solid ${C.accent}44`,borderRadius:8,padding:"7px 12px",fontSize:12,color:C.accent,display:"flex",alignItems:"center",gap:8}}>
-            📍 {t('terrain.from_label')} : <strong>{city||t('terrain.gps_pos_label')}</strong>
-            <button onClick={()=>{setStatus("idle");setResult(null);setPos(null);setCity("");}} style={{marginLeft:"auto",background:"none",border:"none",color:C.sub,cursor:"pointer",fontSize:11,fontFamily:C.font}}>✕ {t('terrain.change_pos')}</button>
-          </div>
-          <div style={{background:`linear-gradient(135deg,${sp?.color}18,${C.card2})`,border:`2px solid ${sp?.color}44`,borderRadius:16,padding:18}}>
-            <div style={{display:"flex",justifyContent:"space-between",alignItems:"center",marginBottom:12}}>
-              <div>
-                <div style={{fontFamily:C.head,fontWeight:700,fontSize:38,color:sp?.color,lineHeight:1}}>{result.dur}</div>
-                <div style={{fontSize:12,color:C.sub,marginTop:3}}>{MODES.find(m=>m.id===mode)?.label} · {result.dist} km</div>
-              </div>
-              <div style={{fontSize:34}}>{MODES.find(m=>m.id===mode)?.icon}</div>
-            </div>
-            <div style={{display:"flex",flexDirection:"column",gap:8}}>
-              {result.steps.map((s,i)=>(
-                <div key={i} style={{display:"flex",gap:10,fontSize:13,color:C.text}}>
-                  <div style={{width:20,height:20,borderRadius:"50%",background:`${sp?.color}30`,border:`1px solid ${sp?.color}50`,display:"flex",alignItems:"center",justifyContent:"center",fontSize:10,color:sp?.color,fontWeight:700,flexShrink:0}}>{i+1}</div>
-                  {s}
-                </div>
-              ))}
-            </div>
-          </div>
-          <button onClick={()=>{ if(!terrain.lat||!terrain.lng) return; window.open(pos?`https://www.google.com/maps/dir/${pos.lat},${pos.lng}/${terrain.lat},${terrain.lng}`:`https://www.google.com/maps/search/?api=1&query=${terrain.lat},${terrain.lng}`,"_blank"); }}
-            style={{width:"100%",padding:"12px",borderRadius:12,background:"rgba(66,133,244,.15)",border:"2px solid rgba(66,133,244,.4)",color:"#4285f4",fontSize:14,fontWeight:700,cursor:"pointer",fontFamily:C.font,display:"flex",alignItems:"center",justifyContent:"center",gap:8}}>
-            <span style={{fontSize:18}}>🗺️</span> {t('terrain.open_gmaps')}
-          </button>
-          {result.mins>0 && (
-            <div style={{background:C.card,border:`1px solid ${C.border}`,borderRadius:10,padding:"10px 14px",display:"flex",justifyContent:"space-between",alignItems:"center"}}>
-              <span style={{fontSize:12,color:C.sub}}>⏰ {t('terrain.arrival_est')}</span>
-              <span style={{fontSize:14,fontWeight:700,color:C.text}}>{(()=>{const e=new Date(Date.now()+result.mins*60000);return`${String(e.getHours()).padStart(2,"0")}h${String(e.getMinutes()).padStart(2,"0")}`;})()}</span>
-            </div>
-          )}
-        </div>
-      )}
-    </div>
-  );
+// Directions in the phone's navigation app: Plans on iOS, Google Maps elsewhere. Routes to the
+// terrain's coordinates (exact pin) and falls back to its address when it has none.
+function terrainMapsUrl(t) {
+  const address = [t.address, t.postalCode, t.city, t.country].filter(Boolean).join(", ");
+  const dest = t.lat != null && t.lng != null ? `${t.lat},${t.lng}` : address;
+  const ios = Capacitor.getPlatform() === "ios" || /iPad|iPhone|iPod|Macintosh/.test(navigator.userAgent);
+  return ios
+    ? `https://maps.apple.com/?daddr=${encodeURIComponent(dest)}&q=${encodeURIComponent(t.name || address)}`
+    : `https://www.google.com/maps/dir/?api=1&destination=${encodeURIComponent(dest)}`;
 }
 
 function ReservationTab({ terrain, user, sp }) {
@@ -2194,6 +2189,7 @@ function DispoTab({ terrain, user, sp }) {
   useEffect(()=>{
     const iv = setInterval(()=>{
       const p=SEED_PLAYERS[Math.floor(Math.random()*SEED_PLAYERS.length)];
+      if(!p) return;
       const d=DAYS[Math.max(0,di0-1+Math.floor(Math.random()*3))];
       const h=HOURS[Math.floor(Math.random()*HOURS.length)];
       if(d&&h) RT.join(terrain.id,`${d}-${h}`,p);
@@ -2502,10 +2498,21 @@ function InviteTab({ terrain, user, sp }) {
 }
 
 // ─── TERRAIN DETAIL ───────────────────────────────────────────────────────────
+// Terrain detail tabs; those backed by client-only data follow FEATURES
+const TERRAIN_TABS = [
+  FEATURES.matchInvites  && "invite",
+  FEATURES.bookings      && "resa",
+  FEATURES.presence      && "dispo",
+  FEATURES.terrainPhotos && "photos",
+  "info",
+].filter(Boolean);
+const TERRAIN_TAB_KEYS = { invite:"tab_invite", resa:"tab_resa", dispo:"tab_dispo", photos:"tab_photos", info:"tab_info" };
+
 function TerrainDetail({ terrain, onBack, user, onUpdatePhone, onDelete }) {
   const {t} = useTranslation();
-  const [tab,setTab] = useState("itinerary");
+  const [tab,setTab] = useState(TERRAIN_TABS[0]);
   const [confirmDel, setConfirmDel] = useState(false);
+  const [reporting, setReporting] = useState(false);
   const [showPhoneModal, setShowPhoneModal] = useState(false);
   const [userPhoneInput, setUserPhoneInput] = useState("");
   const [phoneRevealed, setPhoneRevealed] = useState(false);
@@ -2532,7 +2539,7 @@ function TerrainDetail({ terrain, onBack, user, onUpdatePhone, onDelete }) {
 
   if (!terrain) return null;
 
-  const TABS_LIST = ["itinerary","invite","resa","dispo","photos","info"];
+  const TABS_LIST = TERRAIN_TABS;
   const tabIdx = TABS_LIST.indexOf(tab);
 
   const goToTab = (newTab, dir) => { setSlideDir(dir); setTab(newTab); };
@@ -2562,6 +2569,11 @@ function TerrainDetail({ terrain, onBack, user, onUpdatePhone, onDelete }) {
       <div style={{maxWidth:760,margin:"0 auto"}}>
         <div style={{display:"flex",justifyContent:"space-between",alignItems:"center",marginBottom:16}}>
           <button onClick={onBack} style={{background:"none",border:"none",color:C.sub,cursor:"pointer",fontSize:13,fontFamily:C.font}}>{t('terrain.back')}</button>
+          {/* Only user-added terrains are user content; official RES ones can't be reported */}
+          {terrain.userAdded && user?.id && user?.role!=="admin" && (
+            <button onClick={()=>setReporting(true)} style={{background:"none",border:`1px solid ${C.border}`,borderRadius:8,padding:"5px 10px",color:C.sub,fontSize:12,cursor:"pointer",fontFamily:C.font}}>🚩 {tm('report')}</button>
+          )}
+          {reporting && <ReportModal target={{type:"terrain",id:terrain.id}} title={tm('report_terrain')} onClose={()=>setReporting(false)}/>}
           {onDelete && user?.role==="admin" && (
             confirmDel ? (
               <div style={{display:"flex",gap:8,alignItems:"center"}}>
@@ -2634,26 +2646,26 @@ function TerrainDetail({ terrain, onBack, user, onUpdatePhone, onDelete }) {
                 </div>
               </button>
             )}
-            {terrain.lat && terrain.lng && (
-              <a href={`http://maps.apple.com/?daddr=${terrain.lat},${terrain.lng}&q=${encodeURIComponent(terrain.name)}`}
+            {((terrain.lat && terrain.lng) || terrain.address) && (
+              <a href={terrainMapsUrl(terrain)}
                 target="_blank" rel="noopener noreferrer"
                 style={{display:"inline-flex",alignItems:"center",gap:8,marginTop:12,background:C.card2,border:`1px solid ${C.border}`,borderRadius:12,padding:"10px 18px",textDecoration:"none",cursor:"pointer",alignSelf:"flex-start"}}>
                 <span style={{fontSize:20}}>🧭</span>
                 <div>
                   <div style={{fontSize:10,color:C.text,fontWeight:700,letterSpacing:.5}}>{t('terrain.directions')}</div>
-                  <div style={{fontSize:11,color:C.sub,marginTop:1}}>{t('terrain.directions_hint')}</div>
+                  <div style={{fontSize:11,color:C.sub,marginTop:1,maxWidth:220,overflow:"hidden",textOverflow:"ellipsis",whiteSpace:"nowrap"}}>{[terrain.address,terrain.postalCode,terrain.city].filter(Boolean).join(", ") || t('terrain.directions_hint')}</div>
                 </div>
               </a>
             )}
           </div>
         </div>
 
-        {/* Tabs */}
-        <div style={{display:"flex",gap:2,marginBottom:16,background:C.card,borderRadius:10,padding:4,border:`1px solid ${C.border}`}}>
-          {[["itinerary","tab_itinerary"],["invite","tab_invite"],["resa","tab_resa"],["dispo","tab_dispo"],["photos","tab_photos"],["info","tab_info"]].map(([tabId,tk],i)=>(
+        {/* Tabs (no bar when only the info tab is left) */}
+        {TABS_LIST.length>1 && <div style={{display:"flex",gap:2,marginBottom:16,background:C.card,borderRadius:10,padding:4,border:`1px solid ${C.border}`}}>
+          {TABS_LIST.map(tabId=>[tabId,TERRAIN_TAB_KEYS[tabId]]).map(([tabId,tk],i)=>(
             <button key={tabId} style={tabSt(tabId)} onClick={()=>goToTab(tabId, i > tabIdx ? "right" : "left")}>{t('terrain.'+tk)}</button>
           ))}
-        </div>
+        </div>}
 
         <div
           key={tab}
@@ -2661,7 +2673,6 @@ function TerrainDetail({ terrain, onBack, user, onUpdatePhone, onDelete }) {
           onTouchStart={handleTouchStart}
           onTouchEnd={handleTouchEnd}
         >
-          {tab==="itinerary" && <ItineraryTab terrain={terrain} sp={sp}/>}
           {tab==="invite"    && <InviteTab terrain={terrain} user={user} sp={sp}/>}
           {tab==="resa"      && <ReservationTab terrain={terrain} user={user} sp={sp}/>}
           {tab==="dispo"     && <DispoTab terrain={terrain} user={user} sp={sp}/>}
@@ -2679,7 +2690,7 @@ function TerrainDetail({ terrain, onBack, user, onUpdatePhone, onDelete }) {
         </div>
 
         {/* Dots indicator */}
-        <div style={{display:"flex",justifyContent:"center",alignItems:"center",gap:6,marginTop:20,paddingBottom:4}}>
+        {TABS_LIST.length>1 && <div style={{display:"flex",justifyContent:"center",alignItems:"center",gap:6,marginTop:20,paddingBottom:4}}>
           {TABS_LIST.map((t,i)=>(
             <div key={t}
               onClick={()=>goToTab(t, i > tabIdx ? "right" : "left")}
@@ -2693,7 +2704,7 @@ function TerrainDetail({ terrain, onBack, user, onUpdatePhone, onDelete }) {
               }}
             />
           ))}
-        </div>
+        </div>}
       </div>
       {showPhoneModal && (
         <div style={{position:"fixed",inset:0,background:"rgba(0,0,0,0.75)",zIndex:1000,display:"flex",alignItems:"center",justifyContent:"center",padding:20}} onClick={()=>setShowPhoneModal(false)}>
@@ -3227,6 +3238,17 @@ function TeamsView({ user, terrains, onGoToMessages, teams=[], refreshTeams }) {
     setTeamName(""); setTeamCity(user?.city||""); setShowCreate(false);
   };
 
+  // Open team, no captain approval (FEATURES.teamJoinRequests off): join directly server-side
+  const [joinBusyId, setJoinBusyId] = useState(null);
+  const joinOpenTeam = async team => {
+    setJoinBusyId(team.id);
+    try {
+      const res = await fetch(`${API}/api/teams/${team.id}/join`, { method:'POST', headers: authHeader() });
+      if (res.ok) refreshTeams?.();
+    } catch {}
+    setJoinBusyId(null);
+  };
+
   const sendJoinRequest = () => {
     if (!joinModal || !user) return;
     TEAM_REQ.send({ teamId:joinModal.id, teamName:joinModal.name, captainId:joinModal.captainId, fromUserId:user.id, fromName:user.name, note:joinNote.trim() });
@@ -3276,22 +3298,22 @@ function TeamsView({ user, terrains, onGoToMessages, teams=[], refreshTeams }) {
           </div>
         )}
 
-        {/* Tabs */}
-        <div style={{display:"flex",background:C.card,borderRadius:12,padding:4,gap:4,marginBottom:16}}>
+        {/* Tabs (hidden when "Équipes" is the only one left) */}
+        {(FEATURES.challenges || (FEATURES.teamJoinRequests && myTeams.length>0)) && <div style={{display:"flex",background:C.card,borderRadius:12,padding:4,gap:4,marginBottom:16}}>
           <button onClick={()=>setViewTab("teams")} style={{flex:1,padding:"9px",border:"none",borderRadius:9,background:viewTab==="teams"?C.accent:"transparent",color:viewTab==="teams"?"#06090f":C.sub,fontFamily:C.font,fontSize:12,fontWeight:700,cursor:"pointer",transition:"all .2s"}}>
             {t('teams.tab_teams')}
           </button>
-          <button onClick={()=>setViewTab("matches")} style={{flex:1,padding:"9px",border:"none",borderRadius:9,background:viewTab==="matches"?C.orange:"transparent",color:viewTab==="matches"?"#06090f":C.sub,fontFamily:C.font,fontSize:12,fontWeight:700,cursor:"pointer",transition:"all .2s",position:"relative"}}>
+          {FEATURES.challenges && <button onClick={()=>setViewTab("matches")} style={{flex:1,padding:"9px",border:"none",borderRadius:9,background:viewTab==="matches"?C.orange:"transparent",color:viewTab==="matches"?"#06090f":C.sub,fontFamily:C.font,fontSize:12,fontWeight:700,cursor:"pointer",transition:"all .2s",position:"relative"}}>
             {t('teams.tab_matches')}
             {incomingCount>0 && <span style={{position:"absolute",top:5,right:10,minWidth:16,height:16,borderRadius:8,background:C.red,color:"#fff",fontSize:10,fontWeight:800,display:"inline-flex",alignItems:"center",justifyContent:"center",padding:"0 3px"}}>{incomingCount}</span>}
-          </button>
-          {myTeams.length>0 && (
+          </button>}
+          {FEATURES.teamJoinRequests && myTeams.length>0 && (
             <button onClick={()=>setViewTab("requests")} style={{flex:1,padding:"9px",border:"none",borderRadius:9,background:viewTab==="requests"?C.yellow:"transparent",color:viewTab==="requests"?"#06090f":C.sub,fontFamily:C.font,fontSize:12,fontWeight:700,cursor:"pointer",transition:"all .2s",position:"relative"}}>
               {t('teams.tab_requests')}
               {totalPending>0 && <span style={{position:"absolute",top:5,right:10,minWidth:16,height:16,borderRadius:8,background:C.red,color:"#fff",fontSize:10,fontWeight:800,display:"inline-flex",alignItems:"center",justifyContent:"center",padding:"0 3px"}}>{totalPending}</span>}
             </button>
           )}
-        </div>
+        </div>}
 
         {/* ── ÉQUIPES TAB ── */}
         {viewTab==="teams" && (
@@ -3344,7 +3366,7 @@ function TeamsView({ user, terrains, onGoToMessages, teams=[], refreshTeams }) {
                 const accepted    = user && TEAM_REQ.userAccepted(user.id, team.id);
                 const memberCount = team.members;
                 const pendingCount = isCaptain ? TEAM_REQ.reqsForCaptain(user.id).filter(r=>r.teamId===team.id).length : 0;
-                const canChallenge = !isCaptain;
+                const canChallenge = FEATURES.challenges && !isCaptain;
                 const alreadyChallenged = myTeams.some(mt=>MATCH_REQ.hasPending(mt.id,team.id)) || (user && MATCH_REQ.hasPendingSolo(user.id,team.id));
                 return (
                   <div key={team.id} style={{background:C.card,border:`1px solid ${isCaptain?C.accent+"40":C.border}`,borderRadius:14,padding:14}}>
@@ -3373,7 +3395,7 @@ function TeamsView({ user, terrains, onGoToMessages, teams=[], refreshTeams }) {
                             {t('teams.invite_btn')}
                           </button>
                         ) : (
-                          <button onClick={team.open&&!hasPending&&!accepted?()=>setJoinModal(team):undefined}
+                          <button onClick={team.open&&!hasPending&&!accepted&&joinBusyId!==team.id?()=>(FEATURES.teamJoinRequests?setJoinModal(team):joinOpenTeam(team)):undefined}
                             style={{padding:"5px 10px",background:accepted?`${C.green}18`:hasPending?`${C.yellow}15`:team.open?C.aLow:"transparent",border:`1px solid ${accepted?C.green+"44":hasPending?C.yellow+"44":team.open?C.accent+"44":C.border}`,borderRadius:7,color:accepted?C.green:hasPending?C.yellow:team.open?C.accent:C.sub,fontSize:11,fontWeight:600,cursor:team.open&&!hasPending&&!accepted?"pointer":"default",fontFamily:C.font}}>
                             {accepted?`✅ ${t('teams.member_badge')}`:hasPending?`⏳ ${t('common.pending')}`:team.open?t('teams.join'):t('teams.full_label')}
                           </button>
@@ -3384,7 +3406,7 @@ function TeamsView({ user, terrains, onGoToMessages, teams=[], refreshTeams }) {
                             {alreadyChallenged?`⏳ ${t('teams.challenge_sent_short')}`:`⚔️ ${t('teams.challenge_short')}`}
                           </button>
                         )}
-                        {isCaptain && pendingCount>0 && (
+                        {FEATURES.teamJoinRequests && isCaptain && pendingCount>0 && (
                           <button onClick={()=>setViewTab("requests")} style={{fontSize:11,fontWeight:700,color:C.yellow,background:`${C.yellow}15`,border:`1px solid ${C.yellow}40`,borderRadius:7,padding:"4px 9px",cursor:"pointer",fontFamily:C.font,display:"flex",alignItems:"center",gap:4}}>
                             🔔 {pendingCount} demande{pendingCount>1?"s":""}
                           </button>
@@ -3685,10 +3707,22 @@ function TeamsView({ user, terrains, onGoToMessages, teams=[], refreshTeams }) {
 
 
 // ─── USER PROFILE MODAL ───────────────────────────────────────────────────────
-function UserProfileModal({ profile, currentUser, onClose, onGoToMessages }) {
+function UserProfileModal({ profile, currentUser, onClose, onGoToMessages, onBlocked }) {
   const {t} = useTranslation();
   const [isFriend, setIsFriend] = useState(false);
   const [hasPending, setHasPending] = useState(false);
+  const [reporting, setReporting] = useState(false);
+  const [isBlocked, setIsBlocked] = useState(false);
+  const isSelf = String(profile.id) === String(currentUser?.id);
+  useEffect(() => {
+    if (!currentUser?.id || isSelf) return;
+    fetchBlockedUsers().then(list => setIsBlocked(list.some(b => String(b.id) === String(profile.id))));
+  }, [currentUser?.id, profile.id]); // eslint-disable-line react-hooks/exhaustive-deps
+  const toggleBlock = async () => {
+    if (isBlocked) { if (await unblockUser(profile.id)) setIsBlocked(false); return; }
+    if (!confirmBlock(profile.name)) return;
+    if (await blockUser(profile.id)) { setIsBlocked(true); setIsFriend(false); onBlocked?.(profile.id); onClose(); }
+  };
 
   useEffect(() => {
     if (!currentUser?.id) return;
@@ -3828,6 +3862,13 @@ function UserProfileModal({ profile, currentUser, onClose, onGoToMessages }) {
               💬 {t('common.message_btn')}
             </button>
           </div>
+          {currentUser?.id && !isSelf && (
+            <div style={{display:"flex",gap:8,marginTop:10}}>
+              <button onClick={()=>setReporting(true)} style={{flex:1,padding:"9px",borderRadius:10,border:`1px solid ${C.border}`,background:"none",color:C.sub,fontFamily:C.font,fontSize:12,fontWeight:600,cursor:"pointer"}}>🚩 {tm('report')}</button>
+              <button onClick={toggleBlock} style={{flex:1,padding:"9px",borderRadius:10,border:`1px solid ${C.red}44`,background:"none",color:C.red,fontFamily:C.font,fontSize:12,fontWeight:600,cursor:"pointer"}}>{isBlocked?tm('unblock'):`🚫 ${tm('block')}`}</button>
+            </div>
+          )}
+          {reporting && <ReportModal target={{type:"user",id:profile.id}} title={tm('report_user',{name:profile.name})} onClose={()=>setReporting(false)}/>}
         </div>
       </div>
     </div>
@@ -4077,10 +4118,10 @@ function SocialView({ user, terrains, onGoToMessages }) {
                           style={{background:C.accent,border:"none",borderRadius:8,padding:"6px 12px",color:"#06090f",fontSize:11,fontWeight:700,cursor:"pointer",fontFamily:C.font}}>
                           {t('social.message')}
                         </button>
-                        <button onClick={e=>{e.stopPropagation();setChallengeFriend(u);}}
+                        {FEATURES.challenges && <button onClick={e=>{e.stopPropagation();setChallengeFriend(u);}}
                           style={{background:`${C.orange}20`,border:`1px solid ${C.orange}44`,borderRadius:8,padding:"6px 12px",color:C.orange,fontSize:11,fontWeight:700,cursor:"pointer",fontFamily:C.font}}>
                           {t('social.challenge')}
-                        </button>
+                        </button>}
                         <button onClick={e=>{e.stopPropagation();removeFriend(u);}}
                           style={{background:"transparent",border:`1px solid ${C.border}`,borderRadius:8,padding:"4px 10px",color:C.sub,fontSize:10,fontWeight:600,cursor:"pointer",fontFamily:C.font}}>
                           {t('common.remove_btn')}
@@ -4210,6 +4251,7 @@ function MessagingView({ user, openWith }) {
   const [newTo,setNewTo]       = useState("");
   const [showChat,setShowChat] = useState(false);
   const [viewProfile,setViewProfile] = useState(null);
+  const [reportTarget,setReportTarget] = useState(null); // { target, title }
   const msgEndRef              = useRef();
 
   // Team chat state
@@ -4295,6 +4337,15 @@ function MessagingView({ user, openWith }) {
     const text = teamMsg.trim();
     setTeamMsg("");
     TEAM_CHAT.sendMessage(selTeam, user.id, user.name, text);
+  };
+
+  // Block from a message menu: the server then hides the conversation / their team messages
+  const blockFromChat = async (otherId, name) => {
+    if (!otherId || !confirmBlock(name)) return;
+    if (!(await blockUser(otherId))) return;
+    if (String(selOther) === String(otherId)) { setSel(null); setShowChat(false); }
+    CHAT.loadConversations(user.id);
+    if (selTeam) TEAM_CHAT.loadMessages(selTeam);
   };
 
   const openConvWith = otherId => {
@@ -4456,6 +4507,10 @@ function MessagingView({ user, openWith }) {
                 <span style={{fontSize:11,color:C.sub}}>{t('messages.online')}</span>
               </div>
             </div>
+            <MoreMenu align="right" items={[
+              { label:`🚩 ${tm('report_profile')}`, onClick:()=>setReportTarget({ target:{type:"user",id:selOther}, title:tm('report_user',{name:selOtherProfile.name}) }) },
+              { label:`🚫 ${tm('block')}`, danger:true, onClick:()=>blockFromChat(selOther, selOtherProfile.name) },
+            ]}/>
           </div>
           <div style={{flex:1,overflowY:"auto",padding:"16px 20px",display:"flex",flexDirection:"column",gap:10}}>
             {selConv.length===0 && (
@@ -4482,10 +4537,15 @@ function MessagingView({ user, openWith }) {
                       {timeAgo(msg.ts)} {isMe&&(msg.read?"✓✓":"✓")}
                     </div>
                   </div>
+                  {!isMe && <MoreMenu items={[
+                    { label:`🚩 ${tm('report_message')}`, onClick:()=>setReportTarget({ target:{type:"direct_message",id:msg.id}, title:tm('report_message_title') }) },
+                    { label:`🚫 ${tm('block')}`, danger:true, onClick:()=>blockFromChat(msg.from, fromProfile?.name) },
+                  ]}/>}
                   {isMe && <Avatar name={user.name} size={26} color={C.accent} photo={user.avatar}/>}
                 </div>
               );
             })}
+            {CHAT.sendError[sel] && <div style={{fontSize:11,color:C.red,textAlign:"center",padding:"4px 0"}}>⚠️ {CHAT.sendError[sel]}</div>}
             <div ref={msgEndRef}/>
           </div>
           <div style={{padding:"12px 16px",background:C.card,borderTop:`1px solid ${C.border}`,display:"flex",gap:10,alignItems:"flex-end",flexShrink:0}}>
@@ -4535,7 +4595,7 @@ function MessagingView({ user, openWith }) {
               return (
                 <div key={msg.id} style={{display:"flex",justifyContent:isMe?"flex-end":"flex-start",gap:8,alignItems:"flex-end"}}>
                   {!isMe && (
-                    <div onClick={()=>openProfile(msg.from)} style={{cursor:"pointer",flexShrink:0}}>
+                    <div onClick={()=>openProfile(msg.userId)} style={{cursor:"pointer",flexShrink:0}}>
                       <Avatar name={msg.from} size={26} color={C.purple}/>
                     </div>
                   )}
@@ -4548,6 +4608,10 @@ function MessagingView({ user, openWith }) {
                       {msg.failed ? "⚠️ Non envoyé — vérifiez votre connexion" : (msg.id.startsWith('tmp_') ? "Envoi…" : timeAgo(msg.ts))}
                     </div>
                   </div>
+                  {!isMe && !String(msg.id).startsWith('tmp_') && <MoreMenu items={[
+                    { label:`🚩 ${tm('report_message')}`, onClick:()=>setReportTarget({ target:{type:"team_message",id:msg.id}, title:tm('report_message_title') }) },
+                    { label:`🚫 ${tm('block')}`, danger:true, onClick:()=>blockFromChat(msg.userId, msg.from) },
+                  ]}/>}
                   {isMe && <Avatar name={user.name} size={26} color={C.purple} photo={user.avatar}/>}
                 </div>
               );
@@ -4588,12 +4652,84 @@ function MessagingView({ user, openWith }) {
       )}
 
       {viewProfile && <UserProfileModal profile={viewProfile} currentUser={user} onClose={()=>setViewProfile(null)}
-        onGoToMessages={id=>{ selectConv(CHAT.cid(user.id,id)); setMsgTab("dm"); setViewProfile(null); }}/>}
+        onGoToMessages={id=>{ selectConv(CHAT.cid(user.id,id)); setMsgTab("dm"); setViewProfile(null); }}
+        onBlocked={id=>{ if (String(selOther)===String(id)) { setSel(null); setShowChat(false); } CHAT.loadConversations(user.id); if (selTeam) TEAM_CHAT.loadMessages(selTeam); }}/>}
+      {reportTarget && <ReportModal target={reportTarget.target} title={reportTarget.title} onClose={()=>setReportTarget(null)}/>}
     </div>
   );
 }
 
 // ─── PROFILE VIEW ─────────────────────────────────────────────────────────────
+// Settings section of the profile: blocked users, contact, legal pages, account deletion
+function SafetySettings({ user, onLogout }) {
+  const [blocked, setBlocked] = useState(null);
+  const [showDelete, setShowDelete] = useState(false);
+  const [pwd, setPwd] = useState("");
+  const [delState, setDelState] = useState({ busy:false, error:"" });
+  useEffect(() => { fetchBlockedUsers().then(setBlocked); }, [user.id]);
+  const unblock = async id => { if (await unblockUser(id)) setBlocked(b => b.filter(x => x.id !== id)); };
+  const deleteAccount = async () => {
+    setDelState({ busy:true, error:"" });
+    try {
+      const res = await fetch(`${API}/api/auth/account`, {
+        method: "DELETE", headers: { "Content-Type": "application/json", ...authHeader() },
+        body: JSON.stringify({ password: pwd }),
+      });
+      if (res.ok) { window.alert(tm('delete_done')); onLogout(); return; }
+      const d = await res.json().catch(() => ({}));
+      setDelState({ busy:false, error: tm(d.code === "wrong_password" ? 'wrong_password' : 'delete_failed') });
+    } catch { setDelState({ busy:false, error:tm('err_offline') }); }
+  };
+  const row = { width:"100%",background:C.card2,border:`1px solid ${C.border}`,borderRadius:10,padding:"11px 14px",display:"flex",alignItems:"center",gap:12,fontFamily:C.font,boxSizing:"border-box" };
+  return (
+    <div style={{background:C.card,border:`1px solid ${C.border}`,borderRadius:14,padding:14,marginBottom:16}}>
+      <div style={{fontSize:10,fontWeight:700,color:C.sub,textTransform:"uppercase",letterSpacing:1.5,marginBottom:10}}>🔒 {tm('safety_title')}</div>
+
+      <div style={{fontSize:12,fontWeight:700,color:C.text,margin:"4px 0 8px"}}>{tm('blocked_users')}</div>
+      {blocked === null ? <div style={{fontSize:12,color:C.sub,marginBottom:10}}>{tm('loading')}</div>
+        : blocked.length === 0 ? <div style={{fontSize:12,color:C.sub,marginBottom:10}}>{tm('no_blocked')}</div>
+        : <div style={{display:"flex",flexDirection:"column",gap:6,marginBottom:10}}>
+            {blocked.map(b=>(
+              <div key={b.id} style={{...row,padding:"8px 12px"}}>
+                <div style={{flex:1,fontSize:13,color:C.text}}>{b.name}{b.city && <span style={{color:C.sub,fontSize:11}}> · {b.city}</span>}</div>
+                <button onClick={()=>unblock(b.id)} style={{background:"none",border:`1px solid ${C.accent}55`,borderRadius:8,padding:"5px 10px",color:C.accent,fontSize:12,fontWeight:700,cursor:"pointer",fontFamily:C.font}}>{tm('unblock')}</button>
+              </div>
+            ))}
+          </div>}
+
+      <div style={{...row,flexDirection:"column",alignItems:"flex-start",gap:4,marginBottom:8}}>
+        <div style={{fontSize:13,fontWeight:700,color:C.text}}>✉️ {tm('contact_title')}</div>
+        <a href={`mailto:${CONTACT_EMAIL}`} style={{fontSize:13,color:C.accent,wordBreak:"break-all"}}>{CONTACT_EMAIL}</a>
+        <div style={{fontSize:11,color:C.sub}}>{tm('reports_24h')}</div>
+      </div>
+      <div style={{display:"flex",gap:8,marginBottom:8}}>
+        <a href={LEGAL_CGU_URL} target="_blank" rel="noreferrer" style={{...row,flex:1,justifyContent:"center",fontSize:12,color:C.text,textDecoration:"none"}}>📄 {tm('terms_title')}</a>
+        <a href={LEGAL_PRIVACY_URL} target="_blank" rel="noreferrer" style={{...row,flex:1,justifyContent:"center",fontSize:12,color:C.text,textDecoration:"none"}}>🔐 {tm('privacy_short')}</a>
+      </div>
+
+      {!showDelete ? (
+        <button onClick={()=>setShowDelete(true)} style={{...row,justifyContent:"center",background:`${C.red}10`,border:`1px solid ${C.red}44`,color:C.red,fontSize:13,fontWeight:700,cursor:"pointer"}}>
+          🗑️ {tm('delete_account')}
+        </button>
+      ) : (
+        <div style={{background:`${C.red}10`,border:`1px solid ${C.red}44`,borderRadius:10,padding:12}}>
+          <div style={{fontSize:13,fontWeight:700,color:C.red,marginBottom:6}}>{tm('delete_confirm_title')}</div>
+          <div style={{fontSize:12,color:C.sub,lineHeight:1.5,marginBottom:10}}>
+            {tm('delete_explain')}
+          </div>
+          <input type="password" value={pwd} onChange={e=>setPwd(e.target.value)} placeholder={tm('password_confirm_ph')}
+            style={{width:"100%",boxSizing:"border-box",background:C.card2,border:`1px solid ${C.border}`,borderRadius:8,padding:"9px 12px",color:C.text,fontSize:13,fontFamily:C.font,outline:"none",marginBottom:8}}/>
+          {delState.error && <div style={{fontSize:12,color:C.red,marginBottom:8}}>{delState.error}</div>}
+          <div style={{display:"flex",gap:8}}>
+            <Btn onClick={()=>{ setShowDelete(false); setPwd(""); setDelState({busy:false,error:""}); }} variant="ghost">{tm('cancel')}</Btn>
+            <Btn onClick={deleteAccount} loading={delState.busy} disabled={!pwd} style={{background:C.red}}>{tm('delete')}</Btn>
+          </div>
+        </div>
+      )}
+    </div>
+  );
+}
+
 function ProfileView({ user, onLogout, onUpdate, onGoSupport, onGoAdmin, terrains }) {
   const {t, i18n: i18nInst} = useTranslation();
   const [editing,setEditing] = useState(false);
@@ -4749,7 +4885,7 @@ function ProfileView({ user, onLogout, onUpdate, onGoSupport, onGoAdmin, terrain
                 </div>
               </div>
               <div style={{display:"flex",gap:8,fontSize:11,color:C.sub,flexWrap:"wrap"}}>
-                {[["🏟️",t('profile.xp_terrain',{n:XP_REWARDS.terrain})],["🏃",t('profile.xp_visit',{n:XP_REWARDS.visit})],["⚽",t('profile.xp_match',{n:XP_REWARDS.match})],["🤝",t('profile.xp_referral',{n:XP_REWARDS.referral})]].map(([ico,lbl])=>(
+                {[["🏟️",t('profile.xp_terrain',{n:XP_REWARDS.terrain})],...(FEATURES.visitMatchXP?[["🏃",t('profile.xp_visit',{n:XP_REWARDS.visit})],["⚽",t('profile.xp_match',{n:XP_REWARDS.match})]]:[]),["🤝",t('profile.xp_referral',{n:XP_REWARDS.referral})]].map(([ico,lbl])=>(
                   <span key={lbl} style={{background:C.card2,borderRadius:20,padding:"3px 9px"}}>{ico} {lbl}</span>
                 ))}
               </div>
@@ -4900,7 +5036,7 @@ function ProfileView({ user, onLogout, onUpdate, onGoSupport, onGoAdmin, terrain
         })()}
 
         {/* Palmarès */}
-        {(() => {
+        {FEATURES.matchScores && (() => {
           const rec      = MATCH_SCORE.recordForUser(user.name);
           const bySport  = MATCH_SCORE.recordBySport(user.name);
           const total    = rec.w + rec.l + rec.d;
@@ -4993,7 +5129,7 @@ function ProfileView({ user, onLogout, onUpdate, onGoSupport, onGoAdmin, terrain
         })()}
 
         {/* Terrains visités */}
-        {(() => {
+        {FEATURES.bookings && (() => {
           const visited = [...new Set(BOOK.forUser(user.name).map(b=>b.terrainId))];
           const vTerrains = terrains.filter(t=>visited.includes(t.id));
           if (!vTerrains.length) return null;
@@ -5116,6 +5252,8 @@ function ProfileView({ user, onLogout, onUpdate, onGoSupport, onGoAdmin, terrain
             </button>
           )}
         </div>
+
+        <SafetySettings user={user} onLogout={onLogout}/>
 
         {editing && (
           <div style={{background:C.card,border:`1px solid ${C.border}`,borderRadius:14,padding:14}}>
@@ -5263,12 +5401,21 @@ function SupportView({ user, onBack }) {
 }
 
 // ─── ADMIN VIEW ────────────────────────────────────────────────────────────────
-function AdminView({ onBack, onMaintenanceChange, terrains: appTerrains, onDeleteTerrain }) {
+// Admin terrain list: { terrains, total } — total is the server count, the list is its first page
+const fetchAdminTerrains = hidden =>
+  fetch(`${API}/api/terrains${hidden ? "?hidden=1" : ""}`, { headers: authHeader(), signal: AbortSignal.timeout(8000) })
+    .then(r=>r.ok?r.json():null).catch(()=>null);
+
+function AdminView({ onBack, onMaintenanceChange, terrains: appTerrains, onDeleteTerrain, teams = [] }) {
   const {t} = useTranslation();
   const [tab,         setTab]        = useState("stats");
   const [loading,     setLoading]    = useState(true);
   const [users,       setUsers]      = useState([]);
   const [terrains,    setTerrains]   = useState([]);
+  const [terrainsTotal,setTerrainsTotal]= useState(null); // server-side total, not rows loaded
+  const [modReports, setModReports] = useState([]);       // content reports (Apple 1.2)
+  const [modFilter,  setModFilter]  = useState("open");
+  const [showHidden,  setShowHidden] = useState(false);
   const [reports,     setReports]    = useState([]);
   const [maintActive, setMaintActive]= useState(false);
   const [maintMsg,    setMaintMsg]   = useState("");
@@ -5281,15 +5428,15 @@ function AdminView({ onBack, onMaintenanceChange, terrains: appTerrains, onDelet
     Promise.all([
       fetch(`${API}/api/admin/users`, { headers: authHeader(), signal: AbortSignal.timeout(4000) })
         .then(r=>r.ok?r.json():[]).catch(()=>[]),
-      fetch(`${API}/api/terrains`, { signal: AbortSignal.timeout(5000) })
-        .then(r=>r.ok?r.json():null).then(d=>d?.terrains).catch(()=>null),
+      fetchAdminTerrains(false),
       fetch(`${API}/api/admin/reports`, { headers: authHeader(), signal: AbortSignal.timeout(4000) })
         .then(r=>r.ok?r.json():null).catch(()=>null),
       fetch(`${API}/api/maintenance`, { signal: AbortSignal.timeout(3000) })
         .then(r=>r.ok?r.json():null).catch(()=>null),
-    ]).then(([u, t, rData, mData]) => {
+    ]).then(([u, td, rData, mData]) => {
       setUsers(u);
-      setTerrains(t?.length ? t : appTerrains||[]);
+      setTerrains(td?.terrains?.length ? td.terrains : appTerrains||[]);
+      setTerrainsTotal(td?.total ?? null);
       if (rData?.reports) setReports(rData.reports);
       if (mData) { setMaintActive(mData.active); setMaintMsg(mData.message||""); }
       setLoading(false);
@@ -5297,6 +5444,37 @@ function AdminView({ onBack, onMaintenanceChange, terrains: appTerrains, onDelet
   }, []);
 
   const flash = msg => { setActionMsg(msg); setTimeout(()=>setActionMsg(""), 2500); };
+
+  const loadModReports = () =>
+    fetch(`${API}/api/admin/content-reports`, { headers: authHeader(), signal: AbortSignal.timeout(6000) })
+      .then(r=>r.ok?r.json():null).then(d=>{ if (d?.reports) setModReports(d.reports); }).catch(()=>{});
+  useEffect(() => { loadModReports(); }, []);
+  const MOD_ACTIONS = {
+    "delete-content": { confirm:tm('confirm_delete_content'), done:`🗑️ ${tm('status_content_deleted')}` },
+    "ban":            { confirm:tm('confirm_ban'),            done:`🚫 ${tm('done_ban')}` },
+    "dismiss":        { confirm:null,                         done:`✅ ${tm('status_dismissed')}` },
+  };
+  const modAction = async (r, action) => {
+    const a = MOD_ACTIONS[action];
+    if (a.confirm && !window.confirm(a.confirm)) return;
+    try {
+      const res = await fetch(`${API}/api/admin/content-reports/${r.id}/${action}`, { method:"POST", headers: authHeader() });
+      const d = await res.json().catch(()=>({}));
+      if (!res.ok) { flash(`❌ ${tm(d.error === "cannot_ban_admin" ? 'err_cannot_ban_admin' : d.error === "no_author" ? 'err_no_author' : 'err_server')}`); return; }
+      flash(a.done); loadModReports();
+    } catch { flash(`❌ ${tm('err_server')}`); }
+  };
+
+  // "Afficher les terrains masqués": ?hidden=1 also returns terrains the visibility rules
+  // hide (admin token required, the server answers 403 otherwise)
+  const toggleHidden = async () => {
+    const next = !showHidden;
+    const d = await fetchAdminTerrains(next);
+    if (!d) { flash(`❌ ${tm('err_load_terrains')}`); return; }
+    setShowHidden(next);
+    setTerrains(d.terrains || []);
+    setTerrainsTotal(d.total ?? null);
+  };
 
   const toggleBlock = async u => {
     const newBlocked = !u.blocked;
@@ -5317,6 +5495,7 @@ function AdminView({ onBack, onMaintenanceChange, terrains: appTerrains, onDelet
       const res = await fetch(`${API}/api/terrains/${t.id}`, { method: 'DELETE', headers: authHeader() });
       if (!res.ok) throw new Error();
       setTerrains(prev => prev.filter(x=>x.id!==t.id));
+      setTerrainsTotal(n => n == null ? n : n - 1);
       if (onDeleteTerrain) onDeleteTerrain(t.id);
       flash(`🗑️ Terrain "${t.name}" supprimé`);
     } catch { flash("❌ Erreur suppression"); }
@@ -5346,9 +5525,8 @@ function AdminView({ onBack, onMaintenanceChange, terrains: appTerrains, onDelet
 
   const stats = [
     ["👤", t('profile.stats_users')||"Utilisateurs", users.length,          C.blue],
-    ["🏟️", t('profile.stats_terrains'), terrains.length,        C.accent],
-    ["⚽", t('profile.stats_matchs'),   PAST_MATCHES.length,    C.orange],
-    ["👥", t('nav.teams'),              TEAMS_DATA.length,      C.purple],
+    ["🏟️", t('profile.stats_terrains'), terrainsTotal ?? terrains.length, C.accent],
+    ["👥", t('nav.teams'),              teams.length,           C.purple], // real teams (demo teams filtered out)
     ["🚫", t('common.blocked_badge'),   users.filter(u=>u.blocked).length, C.red],
     ["🔴", t('invites.title'),          reports.filter(r=>r.status==="new").length, C.yellow],
   ];
@@ -5367,7 +5545,8 @@ function AdminView({ onBack, onMaintenanceChange, terrains: appTerrains, onDelet
     { id:"stats",       label:"📊 Stats"     },
     { id:"users",       label:`👤 ${t('profile.stats_users')||"Utilisateurs"}`, count: users.filter(u=>u.blocked).length||0 },
     { id:"terrains",    label:`🏟️ ${t('profile.stats_terrains')}` },
-    { id:"reports",     label:`📋 ${t('invites.title')}`, count: reports.filter(r=>r.status==="new").length },
+    { id:"moderation",  label:`🚩 ${tm('tab_reports')}`, count: modReports.filter(r=>r.status==="open").length },
+    { id:"reports",     label:`🛠️ ${tm('tab_support')}`, count: reports.filter(r=>r.status==="new").length },
     { id:"maintenance", label:`🔧 ${t('common.maintenance_mode')}` },
   ];
 
@@ -5473,7 +5652,16 @@ function AdminView({ onBack, onMaintenanceChange, terrains: appTerrains, onDelet
                 style={{width:"100%",background:C.card,border:`1px solid ${C.border}`,borderRadius:9,padding:"9px 12px 9px 38px",color:C.text,fontSize:13,outline:"none",fontFamily:C.font,boxSizing:"border-box"}}/>
               <span style={{position:"absolute",left:12,top:"50%",transform:"translateY(-50%)",opacity:.4}}>🔍</span>
             </div>
-            <div style={{fontSize:11,color:C.sub,marginBottom:8,fontWeight:700}}>{filteredTerrains.length} terrain{filteredTerrains.length!==1?"s":""}</div>
+            <label style={{display:"flex",alignItems:"center",gap:8,fontSize:12,color:C.text,marginBottom:10,cursor:"pointer"}}>
+              <input type="checkbox" checked={showHidden} onChange={toggleHidden}/>
+              {tm('show_hidden')}
+            </label>
+            <div style={{fontSize:11,color:C.sub,marginBottom:8,fontWeight:700}}>
+              {terrainsTotal!=null && terrainsTotal>terrains.length
+                ? tm('terrains_count_of', { count: filteredTerrains.length, total: terrainsTotal })
+                : tm('terrains_count', { count: filteredTerrains.length })}
+              {showHidden && ` (${tm('hidden_included')})`}
+            </div>
             <div style={{display:"flex",flexDirection:"column",gap:8}}>
               {filteredTerrains.map(tr=>{
                 const s = SPORTS.find(x=>x.id===tr.sport);
@@ -5483,7 +5671,7 @@ function AdminView({ onBack, onMaintenanceChange, terrains: appTerrains, onDelet
                       {s ? <SportEmoji sport={s} size={18}/> : "🏟️"}
                     </div>
                     <div style={{flex:1,minWidth:0}}>
-                      <div style={{fontSize:13,fontWeight:700,color:C.text}}>{tr.name}</div>
+                      <div style={{fontSize:13,fontWeight:700,color:C.text}}>{tr.name}{tr.visible===false && <span style={{marginLeft:6,fontSize:9,fontWeight:700,color:C.sub,border:`1px solid ${C.border}`,borderRadius:5,padding:"1px 5px"}}>{tm('hidden_badge')}</span>}</div>
                       <div style={{fontSize:11,color:C.sub,marginTop:1}}>📍 {tr.city}, {tr.country} · {tr.surface} · {tr.price}</div>
                       {(tr.added_by||tr.addedBy) && <div style={{fontSize:10,color:C.sub,marginTop:1}}>{t('common.added_by')} : {tr.added_by||tr.addedBy}</div>}
                     </div>
@@ -5498,7 +5686,55 @@ function AdminView({ onBack, onMaintenanceChange, terrains: appTerrains, onDelet
           </div>
         )}
 
-        {/* ── SIGNALEMENTS ── */}
+        {/* ── SIGNALEMENTS DE CONTENU ── */}
+        {!loading && tab==="moderation" && (()=>{
+          const TYPE_ICON = { direct_message:"💬", team_message:"👥", user:"👤", terrain:"🏟️" };
+          const typeLabel = ty => `${TYPE_ICON[ty]||""} ${tm('type_' + ty)}`;
+          const STATUS = { open:[tm('status_open'),C.red], content_deleted:[tm('status_content_deleted'),C.sub], user_banned:[tm('status_user_banned'),C.sub], dismissed:[tm('status_dismissed'),C.sub] };
+          const reasonLabel = id => REPORT_REASONS.find(x=>x.id===id)?.label || id;
+          const list = modReports.filter(r => modFilter==="all" || r.status==="open");
+          return (
+            <div>
+              <div style={{display:"flex",gap:6,marginBottom:12}}>
+                <Chip sm active={modFilter==="open"} onClick={()=>setModFilter("open")}>{tm('filter_open')}</Chip>
+                <Chip sm active={modFilter==="all"} onClick={()=>setModFilter("all")}>{tm('filter_all')}</Chip>
+              </div>
+              {list.length===0 ? <div style={{color:C.sub,textAlign:"center",padding:40}}>{tm(modFilter==="open" ? 'no_reports_open' : 'no_reports')}</div> : (
+                <div style={{display:"flex",flexDirection:"column",gap:10}}>
+                  {list.map(r=>{
+                    const [stLabel, stColor] = STATUS[r.status] || [r.status, C.sub];
+                    const changed = r.current_content != null && r.current_content !== r.content_snapshot;
+                    return (
+                      <div key={r.id} style={{background:C.card,border:`1px solid ${r.status==="open"?C.red+"44":C.border}`,borderRadius:12,padding:14}}>
+                        <div style={{display:"flex",justifyContent:"space-between",gap:8,marginBottom:6,flexWrap:"wrap"}}>
+                          <span style={{fontSize:12,fontWeight:700,color:C.text}}>{typeLabel(r.target_type)} · <span style={{color:C.red}}>{reasonLabel(r.reason)}</span></span>
+                          <span style={{fontSize:10,color:C.sub}}>{new Date(r.created_at).toLocaleString("fr-FR")}</span>
+                        </div>
+                        <div style={{fontSize:11,color:C.sub,marginBottom:8}}>
+                          {tm('author')} <b style={{color:C.text}}>{r.reported_name || tm('unknown')}</b>{r.reported_banned && ` (${tm('banned')})`} · {tm('reported_by',{name:r.reporter_name || "?"})}
+                        </div>
+                        <div style={{fontSize:13,color:C.text,background:C.card2,borderRadius:8,padding:"8px 10px",whiteSpace:"pre-wrap",lineHeight:1.5,marginBottom:6}}>{r.content_snapshot || "—"}</div>
+                        {r.current_content == null && <div style={{fontSize:11,color:C.sub,marginBottom:6}}>{tm('err_not_found')}</div>}
+                        {changed && <div style={{fontSize:11,color:C.sub,marginBottom:6}}>{tm('current_content')} {r.current_content}</div>}
+                        {r.details && <div style={{fontSize:12,color:C.sub,fontStyle:"italic",marginBottom:6}}>« {r.details} »</div>}
+                        <div style={{display:"flex",gap:6,alignItems:"center",flexWrap:"wrap"}}>
+                          <span style={{fontSize:10,fontWeight:700,color:stColor,border:`1px solid ${stColor}55`,borderRadius:6,padding:"2px 8px"}}>{stLabel}</span>
+                          {r.status==="open" && <>
+                            <button onClick={()=>modAction(r,"delete-content")} style={{padding:"5px 10px",borderRadius:8,border:`1px solid ${C.red}44`,background:`${C.red}12`,color:C.red,fontSize:11,fontWeight:700,cursor:"pointer",fontFamily:C.font}}>🗑️ {tm('btn_delete_content')}</button>
+                            <button onClick={()=>modAction(r,"ban")} disabled={!r.reported_user_id} style={{padding:"5px 10px",borderRadius:8,border:`1px solid ${C.red}44`,background:"none",color:C.red,fontSize:11,fontWeight:700,cursor:"pointer",fontFamily:C.font,opacity:r.reported_user_id?1:.4}}>🚫 {tm('btn_ban')}</button>
+                            <button onClick={()=>modAction(r,"dismiss")} style={{padding:"5px 10px",borderRadius:8,border:`1px solid ${C.border}`,background:"none",color:C.sub,fontSize:11,fontWeight:700,cursor:"pointer",fontFamily:C.font}}>{tm('btn_dismiss')}</button>
+                          </>}
+                        </div>
+                      </div>
+                    );
+                  })}
+                </div>
+              )}
+            </div>
+          );
+        })()}
+
+        {/* ── SUPPORT (bugs / piratage) ── */}
         {!loading && tab==="reports" && (
           reports.length===0
             ? <div style={{color:C.sub,textAlign:"center",padding:40}}>{t('support.no_reports')}</div>
@@ -5566,9 +5802,9 @@ function InvitesPanel({ user, onClose }) {
   const friendChallenges = MATCH_REQ.friendChallengesFor(user?.id||"");
   const sp = id => SPORTS.find(s=>s.id===id);
   const stCol = s => s==="accepted"?C.green:s==="declined"||s==="rejected"?C.red:C.yellow;
-  const matchPending  = INV.pending(user.name) + friendChallenges.length;
-  const teamPending   = teamReqs.length;
-  const scorePending  = MATCH_SCORE.pendingForUser(user?.name||"");
+  const matchPending  = (FEATURES.matchInvites ? INV.pending(user.name) : 0) + (FEATURES.challenges ? friendChallenges.length : 0);
+  const teamPending   = FEATURES.teamJoinRequests ? teamReqs.length : 0;
+  const scorePending  = FEATURES.matchScores ? MATCH_SCORE.pendingForUser(user?.name||"") : 0;
 
   // Real friend requests received, backed by the friendships table.
   const [friendReqs, setFriendReqs] = useState([]);
@@ -5623,7 +5859,10 @@ function InvitesPanel({ user, onClose }) {
 
         {/* Tabs */}
         <div style={{display:"flex",background:C.card2,margin:"12px 16px 0",borderRadius:10,padding:3,gap:2,flexShrink:0}}>
-          {[["friend",`👤 ${t('social.tab_friends')}`,friendPending,C.accent],["match",`🤝 ${t('teams.tab_matches')}`,matchPending,C.accent],["team",`👥 ${t('teams.tab_teams')}`,teamPending,C.accent],["score",`⚽ ${t('invites.tab_scores')}`,scorePending,C.orange]].map(([tabId,label,cnt,col])=>(
+          {[["friend",`👤 ${t('social.tab_friends')}`,friendPending,C.accent],
+            ...((FEATURES.matchInvites||FEATURES.challenges)?[["match",`🤝 ${t('teams.tab_matches')}`,matchPending,C.accent]]:[]),
+            ...(FEATURES.teamJoinRequests?[["team",`👥 ${t('teams.tab_teams')}`,teamPending,C.accent]]:[]),
+            ...(FEATURES.matchScores?[["score",`⚽ ${t('invites.tab_scores')}`,scorePending,C.orange]]:[])].map(([tabId,label,cnt,col])=>(
             <button key={tabId} onClick={()=>setTab(tabId)}
               style={{flex:1,padding:"7px 0",border:"none",borderRadius:8,background:tab===tabId?col:"transparent",color:tab===tabId?"#06090f":C.sub,fontFamily:C.font,fontSize:10,fontWeight:700,cursor:"pointer",transition:"all .2s",position:"relative"}}>
               {label}
@@ -5845,7 +6084,11 @@ function InviteBell({ user, onClick }) {
       .then(list => setFriendPending(list.length))
       .catch(() => {});
   }, [user.id]);
-  const count = INV.pending(user.name) + TEAM_REQ.pendingForCaptain(user.id) + friendPending + MATCH_SCORE.pendingForUser(user.name) + MATCH_REQ.friendChallengesFor(user.id).length;
+  const count = friendPending
+    + (FEATURES.matchInvites     ? INV.pending(user.name) : 0)
+    + (FEATURES.teamJoinRequests ? TEAM_REQ.pendingForCaptain(user.id) : 0)
+    + (FEATURES.matchScores      ? MATCH_SCORE.pendingForUser(user.name) : 0)
+    + (FEATURES.challenges       ? MATCH_REQ.friendChallengesFor(user.id).length : 0);
   return (
     <div style={{position:"relative",cursor:"pointer"}} onClick={onClick}>
       <div style={{width:34,height:34,borderRadius:10,background:C.card2,border:`1px solid ${C.border}`,display:"flex",alignItems:"center",justifyContent:"center",fontSize:16}}>🤝</div>
@@ -6084,7 +6327,7 @@ export default function App() {
     // without it every team looks like "not mine" regardless of real membership.
     fetch(`${API}/api/teams`, { headers: authHeader(), signal: AbortSignal.timeout(5000) })
       .then(r => r.ok ? r.json() : null)
-      .then(d => { if (d) setTeams(d); })
+      .then(d => { if (Array.isArray(d)) setTeams(d.filter(tm => !tm.isDemo)); }) // demo teams stay hidden
       .catch(() => {});
   }, []);
   useEffect(() => { fetchTeams(); }, [fetchTeams]);
@@ -6097,7 +6340,10 @@ export default function App() {
       .catch(() => {});
   },[]);
 
-  const requestGps = useCallback(async (highAccuracy=true) => {
+  // highAccuracy may be a click event (GPS button): anything but false means high accuracy.
+  // maximumAge: how old a cached fix may be (the automatic call at launch accepts 5 min).
+  const requestGps = useCallback(async (highAccuracy=true, maximumAge=60000) => {
+    highAccuracy = highAccuracy !== false;
     if (GPS_NEEDS_HTTPS) { setGpsError(4); return; }
     setGpsError(null);
     setGpsLoading(true);
@@ -6109,6 +6355,7 @@ export default function App() {
         const p = await Geolocation.getCurrentPosition({
           enableHighAccuracy: highAccuracy,
           timeout: highAccuracy ? 20000 : 10000,
+          maximumAge,
         });
         const pos = { lat: p.coords.latitude, lng: p.coords.longitude };
         setUserPos(pos);
@@ -6142,25 +6389,27 @@ export default function App() {
         if (e.code===3 && highAccuracy) requestGps(false);
         else setGpsError(e.code);
       },
-      {timeout: highAccuracy ? 20000 : 10000, enableHighAccuracy: highAccuracy, maximumAge:60000}
+      {timeout: highAccuracy ? 20000 : 10000, enableHighAccuracy: highAccuracy, maximumAge}
     );
   },[]);// eslint-disable-line react-hooks/exhaustive-deps
 
-  // Géolocalisation → tri par proximité
+  // Géolocalisation → tri par proximité. Runs alongside the map, which already opened at its
+  // saved position: a recent, low-accuracy fix is enough (fast), the GPS button asks for precision.
+  const autoGps = useCallback(() => requestGps(false, 5*60*1000), [requestGps]);
   useEffect(()=>{
     if (GPS_NEEDS_HTTPS) { setGpsError(4); return; }
-    if (Capacitor.isNativePlatform()) { requestGps(); return; }
+    if (Capacitor.isNativePlatform()) { autoGps(); return; }
     if (!navigator.geolocation) { setGpsError(2); return; }
     if (navigator.permissions) {
       navigator.permissions.query({name:"geolocation"}).then(result=>{
-        if (result.state==="granted" || result.state==="prompt") requestGps();
+        if (result.state==="granted" || result.state==="prompt") autoGps();
         else setGpsError(1);
-        result.onchange = () => { if (result.state==="granted") requestGps(); else if (result.state==="denied") setGpsError(1); };
-      }).catch(()=>requestGps());
+        result.onchange = () => { if (result.state==="granted") autoGps(); else if (result.state==="denied") setGpsError(1); };
+      }).catch(()=>autoGps());
     } else {
-      requestGps();
+      autoGps();
     }
-  },[requestGps]);
+  },[autoGps]);
 
   // Unread msg count for badge
   useStore(CHAT);
@@ -6171,6 +6420,36 @@ export default function App() {
   const doLogout = () => {
     localStorage.removeItem('rvf_token');
     setUser(null); setScreen('landing'); setView('map');
+  };
+
+  // Banned or deleted while logged in: any API call then answers account_banned/deleted —
+  // log out with an explanation instead of leaving a half-working session.
+  useEffect(() => {
+    const origFetch = window.fetch;
+    let ended = false;
+    window.fetch = async (...args) => {
+      const res = await origFetch(...args);
+      if ((res.status === 401 || res.status === 403) && String(args[0]).startsWith(API) && localStorage.getItem('rvf_token')) {
+        res.clone().json().then(d => {
+          if (ended || (d?.error !== 'account_banned' && d?.error !== 'account_deleted')) return;
+          ended = true;
+          localStorage.removeItem('rvf_token');
+          window.alert(d.error === 'account_banned' ? tm('banned_alert', { email: CONTACT_EMAIL }) : tm('deleted_alert'));
+          window.location.reload();
+        }).catch(() => {});
+      }
+      return res;
+    };
+    return () => { window.fetch = origFetch; };
+  }, []);
+
+  // Existing accounts that never accepted the current CGU version (server: termsAccepted)
+  const acceptTerms = async () => {
+    try {
+      const res = await fetch(`${API}/api/auth/accept-terms`, { method:'POST', headers: authHeader() });
+      const d = await res.json().catch(() => ({}));
+      if (res.ok && d.user) setUser(u => ({ ...u, ...d.user }));
+    } catch {}
   };
 
   const doUpdate = u => {
@@ -6327,6 +6606,7 @@ export default function App() {
         {screen==="register" && <RegisterScreen onSuccess={doRegister} goBack={()=>setScreen("landing")}/>}
         {screen==="welcome"  && <WelcomeScreen user={user} onEnter={()=>setScreen("app")}/>}
 
+        {screen==="app" && user?.termsAccepted===false && <TermsGate onAccept={acceptTerms} onRefuse={doLogout}/>}
         {screen==="app" && view==="map"      && !selTerrain && <MapView onSelect={handleSelectTerrain} terrains={terrains} clusters={clusters} onViewportChange={loadTerrainsForViewport} user={user} onAddTerrain={addTerrain} userPos={userPos} gpsError={gpsError} gpsLoading={gpsLoading} onRequestGps={requestGps}/>}
         {screen==="app" && view==="terrain"  && selTerrain  && <div style={{flex:1,overflowY:"auto"}}><TerrainDetail terrain={selTerrain} onBack={()=>{setView("map");setTerrain(null);}} user={user} onUpdatePhone={updateTerrainPhone} onDelete={deleteTerrain}/></div>}
         {screen==="app" && view==="teams"    && <TeamsView user={user} terrains={terrains} onGoToMessages={goToMessages} teams={teams} refreshTeams={fetchTeams}/>}
@@ -6334,7 +6614,7 @@ export default function App() {
         {screen==="app" && view==="social"   && <SocialView user={user} terrains={terrains} onGoToMessages={goToMessages}/>}
         {screen==="app" && view==="profile"  && <ProfileView user={user} onLogout={doLogout} onUpdate={doUpdate} onGoSupport={()=>setView("support")} onGoAdmin={()=>setView("admin")} terrains={terrains}/>}
         {screen==="app" && view==="support"  && <SupportView user={user} onBack={()=>setView("profile")}/>}
-        {screen==="app" && view==="admin" && user?.role==="admin" && <AdminView onBack={()=>setView("profile")} onMaintenanceChange={msg=>setMaintenanceBanner(msg)} terrains={terrains} onDeleteTerrain={deleteTerrain}/>}
+        {screen==="app" && view==="admin" && user?.role==="admin" && <AdminView onBack={()=>setView("profile")} onMaintenanceChange={msg=>setMaintenanceBanner(msg)} terrains={terrains} onDeleteTerrain={deleteTerrain} teams={teams}/>}
 
         {showInvites && user && <InvitesPanel user={user} onClose={()=>setShowInvites(false)}/>}
       </div>

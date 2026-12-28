@@ -1,6 +1,7 @@
 import i18n from 'i18next';
 import { initReactI18next } from 'react-i18next';
 import LanguageDetector from 'i18next-browser-languagedetector';
+import MOD from './i18n-moderation';
 
 const resources = {
   fr: { translation: {
@@ -4852,6 +4853,9 @@ const resources = {
     },
   }},
 };
+
+// Moderation / safety texts (reports, blocks, CGU, account deletion) — kept in their own file
+for (const [lng, mod] of Object.entries(MOD)) if (resources[lng]) resources[lng].translation.mod = mod;
 
 i18n
   .use(LanguageDetector)
