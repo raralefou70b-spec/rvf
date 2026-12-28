@@ -143,6 +143,7 @@ const FEATURES = {
   teamJoinRequests: false, // join requests approved by the captain (off: open teams are joined directly via the server)
   matchScores:      false, // post-match scores and W/L record ("Scores" tab, "Palmarès" in the profile)
   visitMatchXP:     false, // XP for visits and matches (computed in the app only)
+  profilePhoto:     false, // profile photo picker (the server does not store the photo yet)
 };
 
 const REFERRAL_LEVELS = [
@@ -720,7 +721,6 @@ function Landing({ goLogin, goRegister }) {
           <Btn onClick={goRegister} variant="solid">{t('landing.create')}</Btn>
           <Btn onClick={goLogin} variant="ghost">{t('landing.login_existing')}</Btn>
         </div>
-        <p style={{marginTop:14,fontSize:11,color:C.sub}}>{t('common.demo_hint')}</p>
       </div>
     </div>
   );
@@ -778,7 +778,6 @@ function LoginScreen({ onSuccess, goBack }) {
           </label>
           <ErrBox msg={apiErr}/>
           <div style={{marginTop:12}}><Btn onClick={submit} loading={loading}>{t('auth.connect')}</Btn></div>
-          <p style={{textAlign:"center",marginTop:12,fontSize:11,color:C.sub}}>{t('common.demo_hint')}</p>
         </div>
       </div>
     </div>
@@ -813,7 +812,7 @@ function RegisterScreen({ onSuccess, goBack }) {
     const e={};
     if (!f.name.trim())                  e.name=t('auth.required');
     if (!/\S+@\S+\.\S+/.test(f.email))  e.email=t('auth.email_invalid');
-    if (f.pwd.length<6)                  e.pwd=t('auth.pwd_min');
+    if (f.pwd.length<8)                  e.pwd=t('auth.pwd_min');
     if (f.pwd!==f.confirm)               e.confirm=t('auth.pwd_mismatch');
     setErr(e);
     if (!Object.keys(e).length) setStep(2);
@@ -2518,6 +2517,8 @@ function TerrainDetail({ terrain, onBack, user, onUpdatePhone, onDelete }) {
   const [phoneRevealed, setPhoneRevealed] = useState(false);
   const [showAddPhone, setShowAddPhone] = useState(false);
   const [addPhoneVal, setAddPhoneVal] = useState("");
+  // The server only lets the terrain's author or an admin set its phone number
+  const canEditPhone = !!user && (user.role==="admin" || (terrain?.addedByUserId!=null && String(terrain.addedByUserId)===String(user.id)));
   const [slideDir, setSlideDir] = useState("");
   const touchStartX = useRef(0);
   const touchStartY = useRef(0);
@@ -2636,7 +2637,7 @@ function TerrainDetail({ terrain, onBack, user, onUpdatePhone, onDelete }) {
                   </div>
                 </button>
               )
-            ) : (
+            ) : canEditPhone && (
               <button onClick={()=>{setAddPhoneVal("");setShowAddPhone(true);}}
                 style={{display:"inline-flex",alignItems:"center",gap:8,marginTop:12,background:C.card2,border:`1px dashed ${C.border}`,borderRadius:12,padding:"10px 18px",cursor:"pointer",alignSelf:"flex-start",fontFamily:C.font}}>
                 <span style={{fontSize:20}}>📞</span>
@@ -4779,11 +4780,15 @@ function ProfileView({ user, onLogout, onUpdate, onGoSupport, onGoAdmin, terrain
         {/* Hero */}
         <div style={{background:`linear-gradient(135deg,${C.accent}12,${C.card})`,border:`1px solid ${C.accent}33`,borderRadius:20,padding:22,marginBottom:16}}>
           <div style={{display:"flex",gap:16,alignItems:"center"}}>
-            <div style={{position:"relative",cursor:"pointer",flexShrink:0}} onClick={()=>fileRef.current.click()}>
-              <Avatar name={user.name} size={70} color={C.accent} photo={user.avatar}/>
-              <div style={{position:"absolute",bottom:0,right:0,width:20,height:20,borderRadius:"50%",background:C.accent,display:"flex",alignItems:"center",justifyContent:"center",fontSize:10}}>✏️</div>
-            </div>
-            <input ref={fileRef} type="file" accept="image/*" style={{display:"none"}} onChange={handleAvatar}/>
+            {FEATURES.profilePhoto ? (<>
+              <div style={{position:"relative",cursor:"pointer",flexShrink:0}} onClick={()=>fileRef.current.click()}>
+                <Avatar name={user.name} size={70} color={C.accent} photo={user.avatar}/>
+                <div style={{position:"absolute",bottom:0,right:0,width:20,height:20,borderRadius:"50%",background:C.accent,display:"flex",alignItems:"center",justifyContent:"center",fontSize:10}}>✏️</div>
+              </div>
+              <input ref={fileRef} type="file" accept="image/*" style={{display:"none"}} onChange={handleAvatar}/>
+            </>) : (
+              <div style={{flexShrink:0}}><Avatar name={user.name} size={70} color={C.accent}/></div>
+            )}
             <div style={{flex:1}}>
               {editing
                 ? <input value={name} onChange={e=>setName(e.target.value)} style={{background:C.card2,border:`1px solid ${C.accent}44`,borderRadius:7,padding:"5px 10px",color:C.text,fontSize:18,fontWeight:700,outline:"none",width:"100%",fontFamily:C.head}}/>
