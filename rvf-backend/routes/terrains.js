@@ -30,6 +30,8 @@ function rowToTerrain(r) {
     addedBy:   r.added_by,
     verified:  r.verified !== false,
     visible:   r.visible !== false,
+    // User-added (not from the official RES import): the only terrains users can report
+    userAdded: !r.source_id,
     createdAt: r.created_at,
   };
 }
@@ -88,17 +90,29 @@ router.get('/', optionalAuth, async (req, res) => {
       // Grid anchored at 0,0 (not at the bbox corner) so dots don't jump while panning;
       // each dot sits at its terrains' centroid. LIMIT is a backstop — clusterCell already bounds it.
       const { rows } = await pool.query(
-        `SELECT avg(lat)::float8 AS lat, avg(lng)::float8 AS lng, count(*)::int AS count
+        `SELECT avg(lat)::float8 AS lat, avg(lng)::float8 AS lng, count(*)::int AS count,
+                CASE WHEN count(*) = 1 THEN min(id) END AS single_id
          FROM terrains
          WHERE ${visibleCond} AND lat BETWEEN $1 AND $2 AND lng BETWEEN $3 AND $4
          GROUP BY floor(lng / $5::float8), floor(lat / $6::float8)
          LIMIT $7`,
         [minLat, maxLat, minLng, maxLng, cellLng, cellLat, MAX_CLUSTERS]
       );
+      // A cell holding a single terrain also carries that terrain, so the app can draw its
+      // sport marker instead of a "1" (older app builds just ignore the extra field)
+      const singleIds = rows.filter(r => r.single_id != null).map(r => r.single_id);
+      const singles = new Map();
+      if (singleIds.length) {
+        const { rows: one } = await pool.query('SELECT * FROM terrains WHERE id = ANY($1::bigint[])', [singleIds]);
+        for (const t of one) singles.set(String(t.id), rowToTerrain(t));
+      }
       const round5 = n => Math.round(n * 1e5) / 1e5;
       return res.json({
         mode: 'clusters',
-        clusters: rows.map(r => ({ lat: round5(r.lat), lng: round5(r.lng), count: r.count })),
+        clusters: rows.map(r => {
+          const terrain = r.single_id != null ? singles.get(String(r.single_id)) : undefined;
+          return { lat: round5(r.lat), lng: round5(r.lng), count: r.count, ...(terrain ? { terrain } : {}) };
+        }),
       });
     }
 

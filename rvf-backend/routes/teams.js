@@ -1,6 +1,7 @@
 const router = require('express').Router();
 const { pool } = require('../db');
 const { requireAuth, optionalAuth } = require('../middleware/auth');
+const { isBlockedEither, notBlockedEither, notBlockedBy } = require('../moderation');
 
 function rowToTeam(r) {
   return {
@@ -121,12 +122,14 @@ router.get('/:id/members', optionalAuth, async (req, res) => {
     const { rows: teamRows } = await pool.query('SELECT id FROM teams WHERE id = $1', [teamId]);
     if (!teamRows[0]) return res.status(404).json({ error: 'team_not_found' });
 
+    // Profiles across a block (either way) are left out for the requester
     const { rows: members } = await pool.query(
       `SELECT tm.id, tm.user_id, tm.role, u.name, u.city, u.xp, u.name_color
        FROM team_members tm JOIN users u ON u.id = tm.user_id
        WHERE tm.team_id = $1 AND tm.status = 'approved'
+         AND ($2::int IS NULL OR ${notBlockedEither('tm.user_id', 2)})
        ORDER BY (tm.role = 'captain') DESC, tm.created_at ASC`,
-      [teamId]
+      [teamId, req.user?.id ?? null]
     );
 
     let pendingInvites = [];
@@ -162,8 +165,9 @@ router.post('/:id/invite', requireAuth, async (req, res) => {
     if (team.is_demo) return res.status(403).json({ error: 'demo_team' });
     if (!(await isTeamMember(req.user.id, teamId))) return res.status(403).json({ error: 'not_a_member' });
 
-    const { rows: userRows } = await pool.query('SELECT id FROM users WHERE id = $1', [targetUserId]);
-    if (!userRows[0]) return res.status(404).json({ error: 'user_not_found' });
+    const { rows: userRows } = await pool.query('SELECT id, blocked FROM users WHERE id = $1', [targetUserId]);
+    if (!userRows[0] || userRows[0].blocked) return res.status(404).json({ error: 'user_not_found' });
+    if (await isBlockedEither(req.user.id, targetUserId)) return res.status(403).json({ error: 'blocked' });
 
     const { rows: existing } = await pool.query(
       'SELECT status FROM team_members WHERE team_id = $1 AND user_id = $2',
@@ -285,8 +289,10 @@ router.get('/:id/messages', requireAuth, async (req, res) => {
       return res.status(403).json({ error: 'not_a_member' });
     const { rows } = await pool.query(
       `SELECT id, team_id, user_id, user_name, content, created_at
-       FROM team_messages WHERE team_id = $1 ORDER BY created_at ASC`,
-      [req.params.id]
+       FROM team_messages tm
+       WHERE team_id = $1 AND ${notBlockedBy('tm.user_id', 2)} -- messages of users I blocked are hidden
+       ORDER BY created_at ASC`,
+      [req.params.id, req.user.id]
     );
     res.json(rows);
   } catch (e) {

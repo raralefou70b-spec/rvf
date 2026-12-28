@@ -106,6 +106,40 @@ async function init() {
       )
     `).catch(e => console.warn('[DB] reports table:', e.message));
 
+    // Moderation (Apple guideline 1.2): reports on user content, user-to-user blocks, terms
+    // acceptance. `reports` above stays the bug/hack support form.
+    await client.query(`
+      CREATE TABLE IF NOT EXISTS content_reports (
+        id               SERIAL PRIMARY KEY,
+        reporter_id      INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+        target_type      TEXT NOT NULL CHECK (target_type IN ('direct_message','team_message','user','terrain')),
+        target_id        TEXT NOT NULL,
+        reported_user_id INTEGER REFERENCES users(id) ON DELETE CASCADE,
+        reason           TEXT NOT NULL CHECK (reason IN ('insulte','harcelement','inapproprie','spam','autre')),
+        details          TEXT NOT NULL DEFAULT '',
+        content_snapshot TEXT NOT NULL DEFAULT '',
+        status           TEXT NOT NULL DEFAULT 'open' CHECK (status IN ('open','content_deleted','user_banned','dismissed')),
+        resolved_by      INTEGER REFERENCES users(id) ON DELETE SET NULL,
+        resolved_at      TIMESTAMPTZ,
+        created_at       TIMESTAMPTZ NOT NULL DEFAULT NOW()
+      );
+      CREATE UNIQUE INDEX IF NOT EXISTS content_reports_once_idx ON content_reports (reporter_id, target_type, target_id);
+      CREATE INDEX IF NOT EXISTS content_reports_target_idx ON content_reports (target_type, target_id);
+      CREATE INDEX IF NOT EXISTS content_reports_created_idx ON content_reports (created_at DESC);
+
+      CREATE TABLE IF NOT EXISTS blocks (
+        blocker_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+        blocked_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+        created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+        PRIMARY KEY (blocker_id, blocked_id),
+        CHECK (blocker_id <> blocked_id)
+      );
+      CREATE INDEX IF NOT EXISTS blocks_blocked_idx ON blocks (blocked_id);
+
+      ALTER TABLE users ADD COLUMN IF NOT EXISTS terms_accepted_at TIMESTAMPTZ;
+      ALTER TABLE users ADD COLUMN IF NOT EXISTS terms_version     TEXT;
+    `).catch(e => console.warn('[DB] moderation tables:', e.message));
+
     await client.query(`
       CREATE TABLE IF NOT EXISTS maintenance (
         id      INTEGER PRIMARY KEY DEFAULT 1,

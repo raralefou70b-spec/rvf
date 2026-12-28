@@ -34,6 +34,7 @@ app.use('/api/teams',   require('./routes/teams'));
 app.use('/api/messages',require('./routes/messages'));
 app.use('/api/users',   require('./routes/users'));
 app.use('/api/friends', require('./routes/friends'));
+app.use('/api/blocks',  require('./routes/blocks'));
 // Public maintenance status (no auth required)
 app.get('/api/maintenance', async (_, res) => {
   try {
@@ -44,6 +45,9 @@ app.get('/api/maintenance', async (_, res) => {
     res.status(500).json({ error: 'Erreur serveur.' });
   }
 });
+
+// Public legal pages (CGU, privacy policy) — the addresses given to Apple and linked in the app
+app.use('/legal', express.static(require('path').join(__dirname, 'public', 'legal'), { extensions: ['html'] }));
 
 app.get('/health', (_, res) => res.json({ ok: true, ts: new Date() }));
 

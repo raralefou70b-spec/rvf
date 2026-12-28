@@ -1,6 +1,7 @@
 const router = require('express').Router();
 const { pool } = require('../db');
 const { requireAuth } = require('../middleware/auth');
+const { isBlockedEither } = require('../moderation');
 
 const cid = (a, b) => [String(a), String(b)].sort().join('::');
 
@@ -22,8 +23,12 @@ router.get('/conversations', requireAuth, async (req, res) => {
   try {
     const { rows } = await pool.query(
       `SELECT DISTINCT ON (cid) *
-       FROM direct_messages
-       WHERE from_user = $1 OR to_user = $1
+       FROM direct_messages dm
+       WHERE (from_user = $1 OR to_user = $1)
+         -- a conversation with someone blocked (either way) is hidden
+         AND NOT EXISTS (SELECT 1 FROM blocks b
+                         WHERE (b.blocker_id = dm.from_user AND b.blocked_id = dm.to_user)
+                            OR (b.blocker_id = dm.to_user AND b.blocked_id = dm.from_user))
        ORDER BY cid, created_at DESC`,
       [me]
     );
@@ -58,6 +63,7 @@ router.get('/:otherId', requireAuth, async (req, res) => {
   const other = String(req.params.otherId);
   const id = cid(me, other);
   try {
+    if (/^\d+$/.test(other) && await isBlockedEither(req.user.id, parseInt(other, 10))) return res.json([]);
     const { rows } = await pool.query(
       `SELECT * FROM direct_messages WHERE cid = $1 ORDER BY created_at ASC`,
       [id]
@@ -75,10 +81,15 @@ router.post('/:otherId', requireAuth, async (req, res) => {
   const other = String(req.params.otherId);
   const content = (req.body.content || '').trim();
   if (!content) return res.status(400).json({ error: 'missing_content' });
-  if (other === me) return res.status(400).json({ error: 'invalid_recipient' });
+  if (other === me || !/^\d+$/.test(other)) return res.status(400).json({ error: 'invalid_recipient' });
 
   const id = cid(me, other);
   try {
+    // The recipient must exist and not be banned; no message either way across a block
+    const { rows: [to] } = await pool.query('SELECT blocked FROM users WHERE id = $1', [other]);
+    if (!to) return res.status(404).json({ error: 'user_not_found' });
+    if (to.blocked) return res.status(403).json({ error: 'recipient_unavailable' });
+    if (await isBlockedEither(req.user.id, parseInt(other, 10))) return res.status(403).json({ error: 'blocked' });
     const { rows } = await pool.query(
       `INSERT INTO direct_messages (cid, from_user, to_user, content)
        VALUES ($1, $2, $3, $4) RETURNING *`,

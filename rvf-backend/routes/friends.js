@@ -1,6 +1,7 @@
 const router = require('express').Router();
 const { pool } = require('../db');
 const { requireAuth } = require('../middleware/auth');
+const { isBlockedEither } = require('../moderation');
 
 // GET /api/friends — my accepted friends (relationship is stored as one row regardless
 // of who sent the request, so we pick whichever side of the row isn't me)
@@ -28,8 +29,9 @@ router.post('/request', requireAuth, async (req, res) => {
   if (targetUserId === req.user.id) return res.status(400).json({ error: 'cannot_add_self' });
 
   try {
-    const { rows: userRows } = await pool.query('SELECT id FROM users WHERE id = $1', [targetUserId]);
-    if (!userRows[0]) return res.status(404).json({ error: 'user_not_found' });
+    const { rows: userRows } = await pool.query('SELECT id, blocked FROM users WHERE id = $1', [targetUserId]);
+    if (!userRows[0] || userRows[0].blocked) return res.status(404).json({ error: 'user_not_found' });
+    if (await isBlockedEither(req.user.id, targetUserId)) return res.status(403).json({ error: 'blocked' });
 
     const { rows: existing } = await pool.query(
       `SELECT status FROM friendships

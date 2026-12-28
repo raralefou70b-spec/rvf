@@ -1,13 +1,15 @@
 const router = require('express').Router();
 const { pool } = require('../db');
 const { requireAuth } = require('../middleware/auth');
+const { notBlockedEither } = require('../moderation');
 
 // GET /api/users?q=search+term
 // Returns other registered users for friend search. Never exposes password_hash or email.
 router.get('/', requireAuth, async (req, res) => {
   const q = (req.query.q || '').trim();
   const params = [req.user.id];
-  let where = 'WHERE id != $1 AND blocked = false';
+  // Banned accounts and anyone across a block (either way) are not listed
+  let where = `WHERE id != $1 AND blocked = false AND ${notBlockedEither('users.id', 1)}`;
   if (q) {
     params.push(`%${q}%`);
     where += ` AND (name ILIKE $2 OR city ILIKE $2)`;
